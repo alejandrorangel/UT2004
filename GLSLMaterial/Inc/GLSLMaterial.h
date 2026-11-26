@@ -132,6 +132,48 @@ struct FGLSLSceneBlock
 // The light as SampleIntensity in the shaders lights with it, for SetLight.
 FGLSLLight GLSLLight(FDynamicLight* Light,FLOAT Scale,const FSphere& LitSphere);
 
+// What the post processing and the env maps find out about the player's view, kept across frames.
+// The devices fill WorldLights from SetLight while the world draws and empty it when it ends.
+class FGLSLView
+{
+public:
+	TArray<FDynamicLight*>	WorldLights;	// The lights actors in the world were lit by.
+	AActor*					ShadowLight;	// Only compared, never dereferenced, the actor may be gone.
+	FLOAT					FocusDiopters;
+	DOUBLE					FocusTime;
+
+	// A world env map's capture point and the box its surroundings are projected on, the Probe uniform.
+	struct FProbe
+	{
+		FVector	Origin,
+				Min,
+				Max;
+	};
+	TMap<QWORD,FProbe>		Probes;			// By quantised origin, so objects that stay put trace once.
+	FName					ProbeMap;
+
+	// Explosions seen lately. Actors carry no spawn time, so the first frame one shows up starts its blast wave.
+	struct FBlast
+	{
+		AActor*	Actor;		// Only compared, NULL once the actor is gone.
+		FVector	Location;
+		FLOAT	Radius,
+				Start;
+	};
+	FBlast					Blasts[16];
+	TMap<FName,FLOAT>		BlastRadii;		// By actor class name, the matching is too slow for every frame.
+
+	FGLSLView();
+	// The light the contact shadows fall from, in camera space: a direction with W 0 for the sun,
+	// a position with its radius in W otherwise, all zero for none.
+	FPlane PickShadowLight(UViewport* Viewport,const FMatrix& ViewWorldToCamera);
+	// The blast waves of the heat haze, HEAT_BLASTS positions and ages then as many radii.
+	void PickBlasts(UViewport* Viewport,const FMatrix& ViewWorldToCamera,FPlane* Out);
+	// The distance the depth of field focuses at, eased toward what the view points at.
+	FLOAT PickFocus(UViewport* Viewport,const FMatrix& ViewWorldToCamera);
+	FProbe FindProbe(UViewport* Viewport,const FMatrix& LocalToWorld,UBOOL ViewModel);
+};
+
 // The device's render state the program depends on.
 struct FGLSLMaterialInput
 {

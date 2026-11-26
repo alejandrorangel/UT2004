@@ -1,5 +1,5 @@
 # The material compiler OpenGLDrv and MetalDrv share, linked into each.
-add_library(GLSLMaterial STATIC Src/GLSLMaterial.cpp Src/GLSLPostProcess.cpp)
+add_library(GLSLMaterial STATIC Src/GLSLMaterial.cpp Src/GLSLPostProcess.cpp Src/GLSLView.cpp)
 target_include_directories(GLSLMaterial PUBLIC Inc)
 target_link_libraries(GLSLMaterial PUBLIC Engine PRIVATE ut_common)
 # Part of shared libraries, and each keeps its own copy instead of binding to the first loaded.

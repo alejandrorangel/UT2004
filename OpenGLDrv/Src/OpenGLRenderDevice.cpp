@@ -17,7 +17,6 @@ UOpenGLRenderDevice::UOpenGLRenderDevice()
 	CopyProgram = OcclusionProgram = OcclusionResolveProgram = CompositeProgram = DepthOfFieldProgram = VolumetricProgram = ResolveProgram = OverlayProgram = IndirectProgram = ShadowAtlas = SunShadow = 0;
 	FrameFence = NULL;
 	DrawElementsBaseVertex = NULL;
-	ShadowLight = NULL;
 	FrameCount = 0;
 	PrevViewValid = FrameViewValid = 0;
 	FlushShadows();

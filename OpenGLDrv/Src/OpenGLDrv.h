@@ -235,9 +235,7 @@ public:
 	enum { LAYOUT_ReflectionOnly = 4 };
 	FMatrix				ViewWorldToCamera,
 						ViewCameraToScreen;
-	TArray<FDynamicLight*>	WorldLights;	// The lights actors in the world were lit by.
-	FLOAT				FocusDiopters;
-	DOUBLE				FocusTime;
+	FGLSLView			View;
 	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
 						ViewFogColor;
 	FVector				FogUp;
@@ -264,25 +262,6 @@ public:
 	TArray<FDeferredDraw>	DeferredDraws;
 	TArray<BYTE>			DeferredIndices;
 
-	// A world env map's capture point and the box its surroundings are projected on, the Probe uniform.
-	struct FProbe
-	{
-		FVector	Origin,
-				Min,
-				Max;
-	};
-	TMap<QWORD,FProbe>	Probes;			// By quantised origin, so objects that stay put trace once.
-
-	// Explosions seen lately. Actors carry no spawn time, so the first frame one shows up starts its blast wave.
-	struct FBlast
-	{
-		AActor*	Actor;		// Only compared, NULL once the actor is gone.
-		FVector	Location;
-		FLOAT	Radius,
-				Start;
-	};
-	FBlast				Blasts[16];
-	FName				ProbeMap;
 
 	FOpenGLRenderInterface(UOpenGLRenderDevice* InRenDev);
 	void DrawDeferred();
@@ -335,11 +314,7 @@ private:
 	void SetQuadIndexBuffer(INT BaseVertexIndex);
 	void Commit();
 	UBOOL CompileMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial);
-	FPlane PickShadowLight();
-	FProbe FindProbe(const FMatrix& LocalToWorld);
-	FLOAT PickFocus();
 	const FOpenGLFogLights* PickFogLights();
-	void PickBlasts(FPlane* Out);
 	void TraceShadows(ULevel* Level,const FVector& Camera);
 	FLOAT TraceSunCell(ULevel* Level,INT I,INT J,FLOAT CameraS);
 };
@@ -406,7 +381,6 @@ class UOpenGLRenderDevice : public URenderDevice
 	TMap<DWORD,FOpenGLProgram*>				Programs;	// By key hash, chained through NextSameHash.
 	TMap<DWORD,GLuint>					Samplers;
 	TMap<FName,BYTE>					HeatKinds;	// EOpenGLHeat by material name, the matching is too slow for every draw.
-	TMap<FName,FLOAT>					BlastRadii;	// By actor class name, for the same reason.
 
 	GLuint	VertexArray,
 			EmptyVertexArray,
@@ -441,7 +415,6 @@ class UOpenGLRenderDevice : public URenderDevice
 						Indirect,				// Light bounced off nearby surfaces at half the world size.
 						IndirectHistory[2],		// Indirect averaged over frames, alternating.
 						Overlay;				// Labels drawn within the world, laid over it after the post processing.
-	AActor*				ShadowLight;			// Only compared, never dereferenced, the actor may be gone.
 	DWORD				FrameCount;
 
 	// The volumetric shadows are traced against the level's collision a little each frame. Static lights
