@@ -59,8 +59,14 @@ enum
 	SAMPLER_VARIANTS	= 32,
 };
 
-// The scene is drawn into textures of its own like in OpenGLDrv. Until those exist the frame draws
-// straight into the drawable, with a depth texture of the drawable's size.
+// The attachments of the target draws go to, which pipeline states depend on.
+struct FMetalFormats
+{
+	MTLPixelFormat	Color[METAL_MAX_COLOR_TARGETS];
+	MTLPixelFormat	Depth;
+	int				Samples;
+};
+
 struct FMetalBackend
 {
 	SDL_Window*					Window = nullptr;
@@ -73,9 +79,13 @@ struct FMetalBackend
 
 	id<MTLCommandBuffer>		Commands = nil;
 	id<CAMetalDrawable>			Drawable = nil;
-	id<MTLTexture>				Depth = nil;
+	id<MTLTexture>				DrawableDepth = nil;
+	bool						DrawableStarted = false;	// Its first pass of the frame has to clear it.
 	id<MTLRenderCommandEncoder>	Encoder = nil;
-	int							Width = 0,
+	FMetalTarget				Target = {};
+	bool						TargetIsDrawable = true;
+	FMetalFormats				Formats = {};
+	int							Width = 0,		// The target's.
 								Height = 0;
 
 	// The clear the next pass loads with, see MetalClear.
@@ -91,7 +101,8 @@ struct FMetalBackend
 	id<MTLDepthStencilState>	DepthStates[4];
 	id<MTLSamplerState>			Samplers[SAMPLER_VARIANTS];
 	id<MTLTexture>				Black = nil;	// What an empty texture slot samples, like an incomplete GL texture.
-	id<MTLRenderPipelineState>	ClearPipelines[2];	// Without and with colour writes.
+	std::unordered_map<std::string,id<MTLRenderPipelineState>>	ClearPipelines;
+	id<MTLLibrary>				ClearLibrary = nil;
 
 	dispatch_group_t			Compiles = dispatch_group_create();
 	std::string					CacheDirectory;
@@ -148,18 +159,7 @@ FMetalBackend* MetalCreate(SDL_Window* Window,char* Name,int NameSize)
 		[B->Black replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:Pixel bytesPerRow:4];
 
 		NSError* Failure = nil;
-		id<MTLLibrary> Clear = [Device newLibraryWithSource:[NSString stringWithUTF8String:ClearShaders] options:nil error:&Failure];
-		for( int i=0; Clear && i<2; i++ )
-		{
-			MTLRenderPipelineDescriptor* Desc = [MTLRenderPipelineDescriptor new];
-			Desc.vertexFunction		= [Clear newFunctionWithName:@"ClearVertex"];
-			Desc.fragmentFunction	= [Clear newFunctionWithName:@"ClearFragment"];
-			Desc.colorAttachments[0].pixelFormat		= MTLPixelFormatBGRA8Unorm;
-			Desc.colorAttachments[0].writeMask			= i ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
-			Desc.depthAttachmentPixelFormat				= MTLPixelFormatDepth32Float_Stencil8;
-			Desc.stencilAttachmentPixelFormat			= MTLPixelFormatDepth32Float_Stencil8;
-			B->ClearPipelines[i] = [Device newRenderPipelineStateWithDescriptor:Desc error:&Failure];
-		}
+		B->ClearLibrary = [Device newLibraryWithSource:[NSString stringWithUTF8String:ClearShaders] options:nil error:&Failure];
 
 		if( Name && NameSize > 0 )
 		{
@@ -219,15 +219,16 @@ bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 		dispatch_semaphore_signal(B->FrameSlots);
 		return false;
 	}
-	if( !B->Depth || B->Depth.width != (NSUInteger)W || B->Depth.height != (NSUInteger)H )
+	if( !B->DrawableDepth || B->DrawableDepth.width != (NSUInteger)W || B->DrawableDepth.height != (NSUInteger)H )
 	{
-		MTLTextureDescriptor* Desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8 width:W height:H mipmapped:NO];
+		MTLTextureDescriptor* Desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
 		Desc.usage			= MTLTextureUsageRenderTarget;
 		Desc.storageMode	= MTLStorageModePrivate;
-		B->Depth = [B->Device newTextureWithDescriptor:Desc];
+		B->DrawableDepth = [B->Device newTextureWithDescriptor:Desc];
 	}
-	B->Width = W;
-	B->Height = H;
+	B->DrawableStarted = false;
+	B->TargetIsDrawable = false;
+	MetalSetTarget(B,nullptr);
 
 	// The frame slot is free, so the ring that frame used is too.
 	FMetalRing& Ring = B->Rings[++B->Frame % RING_COUNT];
@@ -237,33 +238,94 @@ bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 	B->Commands = [B->Queue commandBuffer];
 	dispatch_semaphore_t Slots = B->FrameSlots;
 	[B->Commands addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(Slots); }];
-	// The engine clears at the start of most frames, a frame that doesn't starts from black.
-	B->ClearColor = B->ClearDepth = true;
-	B->ClearColorValue = MTLClearColorMake(0,0,0,1);
-	B->ClearDepthValue = 1.0;
 	*Width = W;
 	*Height = H;
 	return true;
 }
 
-// Opens a pass into the drawable, loading with the clear MetalClear left or keeping what is there.
+static MTLPixelFormat PixelFormat(int Format);
+
+void MetalSetTarget(FMetalBackend* B,const FMetalTarget* Target)
+{
+	FMetalTarget New = {};
+	if( Target )
+		New = *Target;
+	bool IsDrawable = Target == nullptr;
+	if( IsDrawable == B->TargetIsDrawable && memcmp(&New,&B->Target,sizeof(New)) == 0 )
+		return;
+	if( B->Encoder )
+	{
+		[B->Encoder endEncoding];
+		B->Encoder = nil;
+	}
+	B->Target			= New;
+	B->TargetIsDrawable	= IsDrawable;
+	// A clear asked for before belonged to the previous target.
+	B->ClearColor = B->ClearDepth = false;
+
+	memset(&B->Formats,0,sizeof(B->Formats));
+	if( IsDrawable )
+	{
+		B->Formats.Color[0]	= MTLPixelFormatBGRA8Unorm;
+		B->Formats.Depth	= MTLPixelFormatDepth32Float;
+		B->Formats.Samples	= 1;
+		B->Width			= (int)B->DrawableDepth.width;
+		B->Height			= (int)B->DrawableDepth.height;
+		return;
+	}
+	id<MTLTexture> Any = New.NumColors ? New.Color[0]->Texture : New.Depth ? New.Depth->Texture : nil;
+	for( int i=0; i<New.NumColors; i++ )
+		B->Formats.Color[i] = New.Color[i]->Texture.pixelFormat;
+	B->Formats.Depth	= New.Depth ? New.Depth->Texture.pixelFormat : MTLPixelFormatInvalid;
+	B->Formats.Samples	= Any ? (int)Any.sampleCount : 1;
+	B->Width			= Any ? (int)Any.width : 0;
+	B->Height			= Any ? (int)Any.height : 0;
+}
+
+// Opens a pass into the target, loading with the clear MetalClear left or keeping what is there.
 static void BeginPass(FMetalBackend* B)
 {
 	if( B->Encoder )
 		return;
 	MTLRenderPassDescriptor* Pass = [MTLRenderPassDescriptor renderPassDescriptor];
-	Pass.colorAttachments[0].texture		= B->Drawable.texture;
-	Pass.colorAttachments[0].loadAction		= B->ClearColor ? MTLLoadActionClear : MTLLoadActionLoad;
-	Pass.colorAttachments[0].clearColor		= B->ClearColorValue;
-	Pass.colorAttachments[0].storeAction	= MTLStoreActionStore;
-	Pass.depthAttachment.texture			= B->Depth;
-	Pass.depthAttachment.loadAction			= B->ClearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
-	Pass.depthAttachment.clearDepth			= B->ClearDepthValue;
-	// Kept across the passes a clear between draws splits the frame into, dropped at its end.
-	Pass.depthAttachment.storeAction		= MTLStoreActionStore;
-	Pass.stencilAttachment.texture			= B->Depth;
-	Pass.stencilAttachment.loadAction		= MTLLoadActionClear;
-	Pass.stencilAttachment.storeAction		= MTLStoreActionDontCare;
+	if( B->TargetIsDrawable )
+	{
+		// The drawable's contents are undefined until its first pass of the frame clears it.
+		bool First = !B->DrawableStarted;
+		B->DrawableStarted = true;
+		Pass.colorAttachments[0].texture		= B->Drawable.texture;
+		Pass.colorAttachments[0].loadAction		= B->ClearColor || First ? MTLLoadActionClear : MTLLoadActionLoad;
+		Pass.colorAttachments[0].clearColor		= B->ClearColor ? B->ClearColorValue : MTLClearColorMake(0,0,0,1);
+		Pass.colorAttachments[0].storeAction	= MTLStoreActionStore;
+		Pass.depthAttachment.texture			= B->DrawableDepth;
+		Pass.depthAttachment.loadAction			= B->ClearDepth || First ? MTLLoadActionClear : MTLLoadActionLoad;
+		Pass.depthAttachment.clearDepth			= B->ClearDepth ? B->ClearDepthValue : 1.0;
+		Pass.depthAttachment.storeAction		= MTLStoreActionStore;
+	}
+	else
+	{
+		const FMetalTarget& T = B->Target;
+		for( int i=0; i<T.NumColors; i++ )
+		{
+			MTLRenderPassColorAttachmentDescriptor* Color = Pass.colorAttachments[i];
+			Color.texture		= T.Color[i]->Texture;
+			Color.loadAction	= B->ClearColor ? MTLLoadActionClear : MTLLoadActionLoad;
+			// Extra targets clear to nothing, as cleared pixels reflect and bounce nothing.
+			Color.clearColor	= i == 0 ? B->ClearColorValue : MTLClearColorMake(0,0,0,0);
+			Color.storeAction	= T.Resolve[i] ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;
+			Color.resolveTexture = T.Resolve[i] ? T.Resolve[i]->Texture : nil;
+		}
+		if( T.Depth )
+		{
+			Pass.depthAttachment.texture		= T.Depth->Texture;
+			Pass.depthAttachment.loadAction		= B->ClearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
+			Pass.depthAttachment.clearDepth		= B->ClearDepthValue;
+			Pass.depthAttachment.storeAction	= T.DepthResolve ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionStore;
+			Pass.depthAttachment.resolveTexture	= T.DepthResolve ? T.DepthResolve->Texture : nil;
+			// Like a nearest blit of GL's multisampled depth.
+			Pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+		}
+	}
 	B->Encoder = [B->Commands renderCommandEncoderWithDescriptor:Pass];
 	[B->Encoder setFrontFacingWinding:MTLWindingCounterClockwise];
 	B->ClearColor = B->ClearDepth = false;
@@ -290,12 +352,35 @@ void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,boo
 	}
 	int X0 = Rect[0] < 0 ? 0 : Rect[0], Y0 = Rect[1] < 0 ? 0 : Rect[1];
 	int X1 = Rect[0] + Rect[2] > B->Width ? B->Width : Rect[0] + Rect[2], Y1 = Rect[1] + Rect[3] > B->Height ? B->Height : Rect[1] + Rect[3];
-	if( X1 <= X0 || Y1 <= Y0 || !B->ClearPipelines[Color ? 1 : 0] )
+	if( X1 <= X0 || Y1 <= Y0 || !B->ClearLibrary )
 		return;
+	// The depth range does the depth, a target without depth has nothing to write it to.
+	if( !Color && B->Formats.Depth == MTLPixelFormatInvalid )
+		return;
+	std::string Key((const char*)&B->Formats,sizeof(B->Formats));
+	Key += Color ? "c" : "d";
+	__strong id<MTLRenderPipelineState>& Clear = B->ClearPipelines[Key];
+	if( !Clear )
+	{
+		MTLRenderPipelineDescriptor* Desc = [MTLRenderPipelineDescriptor new];
+		Desc.vertexFunction		= [B->ClearLibrary newFunctionWithName:@"ClearVertex"];
+		Desc.fragmentFunction	= [B->ClearLibrary newFunctionWithName:@"ClearFragment"];
+		for( int i=0; i<METAL_MAX_COLOR_TARGETS; i++ )
+		{
+			Desc.colorAttachments[i].pixelFormat	= B->Formats.Color[i];
+			Desc.colorAttachments[i].writeMask		= Color && i == 0 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+		}
+		Desc.depthAttachmentPixelFormat	= B->Formats.Depth;
+		Desc.rasterSampleCount			= B->Formats.Samples;
+		NSError* Failure = nil;
+		Clear = [B->Device newRenderPipelineStateWithDescriptor:Desc error:&Failure];
+		if( !Clear )
+			return;
+	}
 	BeginPass(B);
 	id<MTLRenderCommandEncoder> E = B->Encoder;
-	[E setRenderPipelineState:B->ClearPipelines[Color ? 1 : 0]];
-	[E setDepthStencilState:B->DepthStates[Depth ? 2 : 0]];
+	[E setRenderPipelineState:Clear];
+	[E setDepthStencilState:B->DepthStates[Depth && B->Formats.Depth != MTLPixelFormatInvalid ? 2 : 0]];
 	[E setCullMode:MTLCullModeNone];
 	[E setDepthBias:0.f slopeScale:0.f clamp:0.f];
 	[E setViewport:(MTLViewport){ (double)X0, (double)Y0, (double)(X1 - X0), (double)(Y1 - Y0), DepthValue, DepthValue }];
@@ -309,7 +394,8 @@ void MetalEndFrame(FMetalBackend* B)
 {
 	if( !B->Commands )
 		return;
-	// A frame that only cleared still has to load the clear.
+	// A frame that never drew into the drawable still has to clear it.
+	MetalSetTarget(B,nullptr);
 	BeginPass(B);
 	[B->Encoder endEncoding];
 	B->Encoder = nil;
@@ -374,11 +460,34 @@ static MTLPixelFormat PixelFormat(int Format)
 {
 	switch( Format )
 	{
-	case MPF_BC1:	return MTLPixelFormatBC1_RGBA;
-	case MPF_BC2:	return MTLPixelFormatBC2_RGBA;
-	case MPF_BC3:	return MTLPixelFormatBC3_RGBA;
-	default:		return MTLPixelFormatBGRA8Unorm;
+	case MPF_BC1:		return MTLPixelFormatBC1_RGBA;
+	case MPF_BC2:		return MTLPixelFormatBC2_RGBA;
+	case MPF_BC3:		return MTLPixelFormatBC3_RGBA;
+	case MPF_RGBA8:		return MTLPixelFormatRGBA8Unorm;
+	case MPF_RG8:		return MTLPixelFormatRG8Unorm;
+	case MPF_RG11B10F:	return MTLPixelFormatRG11B10Float;
+	case MPF_RGB10A2:	return MTLPixelFormatRGB10A2Unorm;
+	case MPF_Depth:		return MTLPixelFormatDepth32Float;
+	default:			return MTLPixelFormatBGRA8Unorm;
 	}
+}
+
+FMetalTexture* MetalCreateTarget(FMetalBackend* B,EMetalPixelFormat Format,int Width,int Height,int Samples)
+{
+	MTLTextureDescriptor* Desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:PixelFormat(Format) width:(Width > 0 ? Width : 1) height:(Height > 0 ? Height : 1) mipmapped:NO];
+	Desc.storageMode = MTLStorageModePrivate;
+	if( Samples > 1 )
+	{
+		Desc.textureType	= MTLTextureType2DMultisample;
+		Desc.sampleCount	= Samples;
+		Desc.usage			= MTLTextureUsageRenderTarget;
+	}
+	else
+		Desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	FMetalTexture* Texture = new FMetalTexture;
+	Texture->Texture	= [B->Device newTextureWithDescriptor:Desc];
+	Texture->Format		= Format;
+	return Texture;
 }
 
 FMetalTexture* MetalCreateTexture(FMetalBackend* B,bool Cube,EMetalPixelFormat Format,int Width,int Height,int NumMips)
@@ -506,7 +615,7 @@ static void SaveTranslation(const std::string& File,const FMetalShaderResult* Re
 		remove(Temporary.c_str());
 }
 
-FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,const char* CacheFile)
+FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,bool FlipY,const char* CacheFile)
 {
 	std::shared_ptr<FMetalProgramState> S = std::make_shared<FMetalProgramState>();
 	S->Done = dispatch_semaphore_create(0);
@@ -527,7 +636,7 @@ FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const c
 				std::vector<const char*> Pointers;
 				for( const std::string& Name : Names )
 					Pointers.push_back(Name.c_str());
-				Ok = MetalTranslateShaders(Vertex.c_str(),Fragment.c_str(),Pointers.data(),(int)Pointers.size(),FragmentOutputs,Result);
+				Ok = MetalTranslateShaders(Vertex.c_str(),Fragment.c_str(),Pointers.data(),(int)Pointers.size(),FragmentOutputs,FlipY,Result);
 				if( Ok && File.size() )
 					SaveTranslation(File,Result);
 				else if( !Ok )
@@ -537,7 +646,11 @@ FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const c
 			{
 				// The OS keeps compiled functions by their source, later runs find them there.
 				MTLCompileOptions* Options = [MTLCompileOptions new];
-				Options.mathMode = MTLMathModeSafe;
+				// GL's precision, fast math changes the results of the fog and lighting.
+				if( @available(macOS 15.0,*) )
+					Options.mathMode = MTLMathModeSafe;
+				else
+					Options.fastMathEnabled = NO;
 				id<MTLFunction> Functions[2];
 				for( int i=0; Ok && i<2; i++ )
 				{
@@ -625,6 +738,7 @@ struct FPipelineKey
 	bool					Blend;
 	unsigned char			SrcBlend,
 							DstBlend;
+	FMetalFormats			Formats;
 };
 
 static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
@@ -644,6 +758,7 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 	Key.Blend		= D->Blend;
 	Key.SrcBlend	= D->Blend ? D->SrcBlend : 0;
 	Key.DstBlend	= D->Blend ? D->DstBlend : 0;
+	Key.Formats		= B->Formats;
 	std::string Bytes((const char*)&Key,sizeof(Key));
 	auto Found = B->Pipelines.find(Bytes);
 	if( Found != B->Pipelines.end() )
@@ -690,16 +805,20 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 			Layout.stepRate		= 0;
 		}
 		Desc.vertexDescriptor = Vertex;
-		MTLRenderPipelineColorAttachmentDescriptor* Color = Desc.colorAttachments[0];
-		Color.pixelFormat = MTLPixelFormatBGRA8Unorm;
-		if( Key.Blend )
+		// GL blends every draw buffer alike.
+		for( int i=0; i<METAL_MAX_COLOR_TARGETS; i++ )
 		{
-			Color.blendingEnabled				= YES;
-			Color.sourceRGBBlendFactor			= Color.sourceAlphaBlendFactor		= BlendFactors[Key.SrcBlend];
-			Color.destinationRGBBlendFactor		= Color.destinationAlphaBlendFactor	= BlendFactors[Key.DstBlend];
+			MTLRenderPipelineColorAttachmentDescriptor* Color = Desc.colorAttachments[i];
+			Color.pixelFormat = Key.Formats.Color[i];
+			if( Key.Blend && Color.pixelFormat != MTLPixelFormatInvalid )
+			{
+				Color.blendingEnabled				= YES;
+				Color.sourceRGBBlendFactor			= Color.sourceAlphaBlendFactor		= BlendFactors[Key.SrcBlend];
+				Color.destinationRGBBlendFactor		= Color.destinationAlphaBlendFactor	= BlendFactors[Key.DstBlend];
+			}
 		}
-		Desc.depthAttachmentPixelFormat		= MTLPixelFormatDepth32Float_Stencil8;
-		Desc.stencilAttachmentPixelFormat	= MTLPixelFormatDepth32Float_Stencil8;
+		Desc.depthAttachmentPixelFormat	= Key.Formats.Depth;
+		Desc.rasterSampleCount			= Key.Formats.Samples > 0 ? Key.Formats.Samples : 1;
 		// A state a former run compiled comes out of the archive.
 		if( B->Archive )
 			Desc.binaryArchives = @[B->Archive];
@@ -742,7 +861,9 @@ void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
 	BeginPass(B);
 	id<MTLRenderCommandEncoder> E = B->Encoder;
 	[E setRenderPipelineState:State];
-	[E setDepthStencilState:B->DepthStates[(D->DepthTest ? 1 : 0) | (D->DepthWrite ? 2 : 0)]];
+	// A target without depth draws as if it always passed.
+	bool HasDepth = B->Formats.Depth != MTLPixelFormatInvalid;
+	[E setDepthStencilState:B->DepthStates[HasDepth ? (D->DepthTest ? 1 : 0) | (D->DepthWrite ? 2 : 0) : 0]];
 	[E setCullMode:D->Cull == MC_Front ? MTLCullModeFront : D->Cull == MC_Back ? MTLCullModeBack : MTLCullModeNone];
 	[E setDepthBias:D->DepthBias slopeScale:D->DepthSlope clamp:0.f];
 

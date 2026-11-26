@@ -12,7 +12,12 @@ FMetalRenderInterface::FMetalRenderInterface(UMetalRenderDevice* InRenDev)
 ,	PrecacheMode(PRECACHE_All)
 ,	InWorld(0)
 ,	ViewModel(0)
+,	WorldDrawn(0)
 ,	FogUp(0,0,1)
+,	ViewWorldToCamera(FMatrix::Identity)
+,	ViewCameraToScreen(FMatrix::Identity)
+,	ViewFog(0,0,0,0)
+,	ViewFogColor(0,0,0,0)
 ,	DynamicStride(0)
 ,	DynamicSize(0)
 ,	DynamicComponents(0)
@@ -26,11 +31,12 @@ void FMetalRenderInterface::Locked(UViewport* InViewport)
 	Viewport = InViewport;
 	SavedStateIndex = 0;
 	CurrentState = &SavedStates[0];
+	CurrentState->RenderTarget		= NULL;
 	CurrentState->ViewportX			= 0;
 	CurrentState->ViewportY			= 0;
 	CurrentState->ViewportWidth		= Viewport->SizeX;
 	CurrentState->ViewportHeight	= Viewport->SizeY;
-	InWorld = ViewModel = 0;
+	InWorld = ViewModel = WorldDrawn = 0;
 	PushState();
 }
 
@@ -67,8 +73,15 @@ FMetalTextureResource* FMetalRenderInterface::CacheTexture(FBaseTexture* Texture
 
 UBOOL FMetalRenderInterface::SetRenderTarget(FRenderTarget* RenderTarget)
 {
-	// Render to texture comes with the scene textures. Callers skip what they would draw into it.
-	return 0;
+	FMetalTextureResource* Target = CacheTexture(RenderTarget);
+	if( !Target->Texture || !Target->Depth )
+		return 0;
+	CurrentState->RenderTarget		= Target;
+	CurrentState->ViewportX			= 0;
+	CurrentState->ViewportY			= 0;
+	CurrentState->ViewportWidth		= Target->Width;
+	CurrentState->ViewportHeight	= Target->Height;
+	return 1;
 }
 
 void FMetalRenderInterface::SetViewport(INT X,INT Y,INT Width,INT Height)
@@ -79,15 +92,44 @@ void FMetalRenderInterface::SetViewport(INT X,INT Y,INT Width,INT Height)
 	CurrentState->ViewportHeight	= Height;
 }
 
-// The viewport in drawable pixels, which are more than the viewport's on a Retina display.
-static void DrawableRect(UMetalRenderDevice* RenDev,UViewport* Viewport,FMetalRenderInterface::FSavedState* S,INT* Rect)
+// As OpenGLDrv's CommitTarget. A render target takes the viewport as it is. The world and the drawable map
+// the viewport's pixels onto theirs, which are more on a Retina display and fewer for a scaled world.
+void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect)
 {
+	FMetalTarget	Target;
+	appMemzero(&Target,sizeof(Target));
+	FMetalWorld&	World = RenDev->World;
+	if( S->RenderTarget )
+	{
+		Target.NumColors	= 1;
+		Target.Color[0]		= S->RenderTarget->Texture;
+		Target.Depth		= S->RenderTarget->Depth;
+		MetalSetTarget(RenDev->Backend,&Target);
+		Rect[0] = S->ViewportX;
+		Rect[1] = S->ViewportY;
+		Rect[2] = S->ViewportWidth;
+		Rect[3] = S->ViewportHeight;
+		return;
+	}
+	INT MainWidth = RenDev->DrawableWidth, MainHeight = RenDev->DrawableHeight;
+	if( InWorld && World.Color )
+	{
+		Target.NumColors	= 1;
+		Target.Color[0]		= World.Samples ? World.MultisampleColor : World.Color;
+		Target.Resolve[0]	= World.Samples ? World.Color : NULL;
+		Target.Depth		= World.Samples ? World.MultisampleDepth : World.Depth;
+		Target.DepthResolve	= World.Samples ? World.Depth : NULL;
+		MetalSetTarget(RenDev->Backend,&Target);
+		MainWidth	= World.Width;
+		MainHeight	= World.Height;
+	}
+	else
+		MetalSetTarget(RenDev->Backend,NULL);
 	INT	SW = Max(Viewport->SizeX,1), SH = Max(Viewport->SizeY,1),
-		DW = RenDev->DrawableWidth, DH = RenDev->DrawableHeight,
-		X0 = S->ViewportX * DW / SW,
-		Y0 = S->ViewportY * DH / SH,
-		X1 = ((S->ViewportX + S->ViewportWidth) * DW + SW - 1) / SW,
-		Y1 = ((S->ViewportY + S->ViewportHeight) * DH + SH - 1) / SH;
+		X0 = S->ViewportX * MainWidth / SW,
+		Y0 = S->ViewportY * MainHeight / SH,
+		X1 = ((S->ViewportX + S->ViewportWidth) * MainWidth + SW - 1) / SW,
+		Y1 = ((S->ViewportY + S->ViewportHeight) * MainHeight + SH - 1) / SH;
 	Rect[0] = X0;
 	Rect[1] = Y0;
 	Rect[2] = X1 - X0;
@@ -97,7 +139,7 @@ static void DrawableRect(UMetalRenderDevice* RenDev,UViewport* Viewport,FMetalRe
 void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLOAT Depth,UBOOL UseStencil,DWORD Stencil)
 {
 	// The HUD clears depth for the weapon, its depth range already keeps it in front.
-	if( ViewModel )
+	if( ViewModel && !CurrentState->RenderTarget )
 	{
 		if( !UseColor )
 			return;
@@ -106,33 +148,51 @@ void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLO
 	if( !RenDev->FrameBegun || (!UseColor && !UseDepth) )
 		return;
 	INT Rect[4];
-	DrawableRect(RenDev,Viewport,CurrentState,Rect);
+	CommitTarget(CurrentState,Rect);
 	MetalClear(RenDev->Backend,UseColor != 0,Color.R / 255.f,Color.G / 255.f,Color.B / 255.f,Color.A / 255.f,UseDepth != 0,Depth,Rect);
 }
 
 void FMetalRenderInterface::BeginWorld()
 {
 	InWorld = 1;
-	ViewModel = 0;
+	ViewModel = WorldDrawn = 0;
+	ViewFog = FPlane(0,0,0,0);
+	// The engine's clears before the world began reached the drawable.
+	if( RenDev->FrameBegun )
+	{
+		FSavedState Full = *CurrentState;
+		Full.RenderTarget	= NULL;
+		Full.ViewportX		= Full.ViewportY = 0;
+		Full.ViewportWidth	= Viewport->SizeX;
+		Full.ViewportHeight	= Viewport->SizeY;
+		INT Rect[4];
+		CommitTarget(&Full,Rect);
+		MetalClear(RenDev->Backend,1,0,0,0,0,1,1.f,Rect);
+	}
 }
 
 void FMetalRenderInterface::BeginViewModel(const FMatrix& WorldToCamera,const FMatrix& CameraToScreen)
 {
-	if( InWorld )
-		ViewModel = 1;
+	if( !InWorld )
+		return;
+	ViewModel			= 1;
+	ViewWorldToCamera	= WorldToCamera;
+	ViewCameraToScreen	= CameraToScreen;
 }
 
-// The HUD and menus draw over the world with their own depth.
+// Post processing only applies to the world. The HUD and menus draw over it unchanged and with their own depth.
 void FMetalRenderInterface::EndWorld()
 {
 	if( !InWorld )
 		return;
 	InWorld = ViewModel = 0;
-	if( RenDev->FrameBegun )
-	{
-		INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
-		MetalClear(RenDev->Backend,0,0,0,0,0,1,1.f,Full);
-	}
+	if( !RenDev->FrameBegun )
+		return;
+	FLOAT Gamma = ParseParam(appCmdLine(),TEXT("NOGAMMA")) ? 1.f : Viewport->GetOuterUClient()->Gamma;
+	RenDev->PostProcess(Gamma);
+	INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
+	MetalSetTarget(RenDev->Backend,NULL);
+	MetalClear(RenDev->Backend,0,0,0,0,0,1,1.f,Full);
 }
 
 void FMetalRenderInterface::SetCullMode(ECullMode CullMode)
@@ -170,6 +230,12 @@ void FMetalRenderInterface::SetDistanceFog(UBOOL Enable,FLOAT FogStart,FLOAT Fog
 	CurrentState->FogStart		= Min(FogStart,FogEnd - 1.f);
 	CurrentState->FogEnd		= FogEnd;
 	CurrentState->FogColor		= Color;
+	// The level sets the fog of the player's zone first, its sky, mirrors and coronas follow.
+	if( InWorld && !ViewModel && !CurrentState->RenderTarget && ViewFog.W == 0.f )
+	{
+		ViewFog			= FPlane(CurrentState->FogStart,FogEnd,Enable ? 1.f : 0.f,1.f);
+		ViewFogColor	= Color.Plane();
+	}
 }
 
 void FMetalRenderInterface::SetGlobalColor(FColor Color)
@@ -386,13 +452,19 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	FSavedState*			S = CurrentState;
 	FMetalMaterialState&	M = S->Material;
 	FMetalProgramEntry*		P = M.Program;
-	if( NumPrimitives <= 0 || !RenDev->FrameBegun || !P || !RenDev->ProgramReady(P,0) )
+	// Render targets may be drawn only once, so they wait instead of keeping the hole.
+	if( NumPrimitives <= 0 || !RenDev->FrameBegun || !P || !RenDev->ProgramReady(P,S->RenderTarget != NULL) )
 		return;
 
 	// The first 2D draw after the weapon ends the world.
 	UBOOL Perspective = S->CameraToScreen.M[2][3] == 1.f;
-	if( InWorld && ViewModel && !Perspective )
-		EndWorld();
+	if( InWorld && !S->RenderTarget )
+	{
+		if( !ViewModel )
+			WorldDrawn |= Perspective;
+		else if( !Perspective )
+			EndWorld();
+	}
 
 	static FMetalDraw D;
 	appMemzero(&D,sizeof(D));
@@ -513,14 +585,14 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	D.UniformSize	= P->UniformSize;
 
 	// Where the draw goes. Metal keeps render targets top down like D3D, so nothing is flipped.
-	DrawableRect(RenDev,Viewport,S,D.Viewport);
+	CommitTarget(S,D.Viewport);
 	D.DepthNear	= 0.f;
 	D.DepthFar	= 1.f;
 	// The weapon gets the front of the depth range, so walls never cut into it.
-	if( InWorld )
+	if( InWorld && !S->RenderTarget )
 	{
-		D.DepthNear	= ViewModel ? 0.f : MTL_VIEW_MODEL_DEPTH;
-		D.DepthFar	= ViewModel ? MTL_VIEW_MODEL_DEPTH : 1.f;
+		D.DepthNear	= ViewModel ? 0.f : VIEW_MODEL_DEPTH;
+		D.DepthFar	= ViewModel ? VIEW_MODEL_DEPTH : 1.f;
 	}
 
 	static FGLSLSceneBlock Scene;

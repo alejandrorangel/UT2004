@@ -43,7 +43,9 @@ struct FMetalShaderResult
 
 // GLSL in, MSL out. Each source has its version line, which may be 300 es. FragmentOutputs has a bit per
 // fragment output location to keep, the others are left out for targets without those attachments.
-bool MetalTranslateShaders(const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,FMetalShaderResult* Result);
+// FlipY turns the vertex shader's output upside down, for fullscreen passes whose GLSL reads textures
+// stored bottom up as in GL, while Metal stores what it draws top down.
+bool MetalTranslateShaders(const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,bool FlipY,FMetalShaderResult* Result);
 void MetalFreeShaderResult(FMetalShaderResult* Result);
 
 #endif

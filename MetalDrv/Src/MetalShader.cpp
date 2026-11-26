@@ -56,7 +56,7 @@ static int TextureSlot(FMetalShaderResult* Result,const std::string& Name)
 	return Slot;
 }
 
-static bool ToMSL(const std::vector<unsigned>& SPIRV,EMetalShaderStage Stage,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,FMetalShaderResult* Result)
+static bool ToMSL(const std::vector<unsigned>& SPIRV,EMetalShaderStage Stage,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,bool FlipY,FMetalShaderResult* Result)
 {
 	try
 	{
@@ -72,6 +72,7 @@ static bool ToMSL(const std::vector<unsigned>& SPIRV,EMetalShaderStage Stage,con
 		spirv_cross::CompilerGLSL::Options Common = MSL.get_common_options();
 		// The GLSL turns depth into GL's -1 to 1, Metal's runs from 0.
 		Common.vertex.fixup_clipspace = true;
+		Common.vertex.flip_vert_y = FlipY;
 		MSL.set_common_options(Common);
 
 		spv::ExecutionModel Model = Stage == MSS_Vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
@@ -82,17 +83,21 @@ static bool ToMSL(const std::vector<unsigned>& SPIRV,EMetalShaderStage Stage,con
 			if( Name.empty() )
 				Name = Block.name;
 			bool Scene = Name == "Scene" || Block.name == "Scene";
+			// glslang may give the loose uniforms' block and Scene the same binding, so each gets one of its own here.
 			spirv_cross::MSLResourceBinding Binding;
 			Binding.stage		= Model;
-			Binding.desc_set	= MSL.get_decoration(Block.id,spv::DecorationDescriptorSet);
-			Binding.binding		= MSL.get_decoration(Block.id,spv::DecorationBinding);
-			Binding.msl_buffer	= Scene ? METAL_SCENE_BUFFER : METAL_UNIFORM_BUFFER;
+			Binding.desc_set	= 0;
+			Binding.binding		= Scene ? METAL_SCENE_BUFFER : METAL_UNIFORM_BUFFER;
+			Binding.msl_buffer	= Binding.binding;
+			MSL.set_decoration(Block.id,spv::DecorationDescriptorSet,Binding.desc_set);
+			MSL.set_decoration(Block.id,spv::DecorationBinding,Binding.binding);
 			MSL.add_msl_resource_binding(Binding);
 			if( Scene )
 				continue;
 			// The loose uniforms, glslang's gl_DefaultUniformBlock.
 			const spirv_cross::SPIRType& Type = MSL.get_type(Block.base_type_id);
-			Result->UniformSize[Stage] = (int)MSL.get_declared_struct_size(Type);
+			// The MSL struct is padded to its alignment, which the declared size leaves out.
+			Result->UniformSize[Stage] = ((int)MSL.get_declared_struct_size(Type) + 15) & ~15;
 			for( unsigned i=0; i<Type.member_types.size() && Result->NumUniforms[Stage] < METAL_MAX_SHADER_UNIFORMS; i++ )
 			{
 				FMetalShaderUniform& Out = Result->Uniforms[Stage][Result->NumUniforms[Stage]++];
@@ -111,10 +116,12 @@ static bool ToMSL(const std::vector<unsigned>& SPIRV,EMetalShaderStage Stage,con
 			}
 			spirv_cross::MSLResourceBinding Binding;
 			Binding.stage		= Model;
-			Binding.desc_set	= MSL.get_decoration(Image.id,spv::DecorationDescriptorSet);
-			Binding.binding		= MSL.get_decoration(Image.id,spv::DecorationBinding);
+			Binding.desc_set	= 0;
+			Binding.binding		= 16 + Slot;
 			Binding.msl_texture	= Slot;
 			Binding.msl_sampler	= Slot;
+			MSL.set_decoration(Image.id,spv::DecorationDescriptorSet,Binding.desc_set);
+			MSL.set_decoration(Image.id,spv::DecorationBinding,Binding.binding);
 			MSL.add_msl_resource_binding(Binding);
 		}
 		if( Stage == MSS_Vertex )
@@ -144,7 +151,7 @@ static bool ToMSL(const std::vector<unsigned>& SPIRV,EMetalShaderStage Stage,con
 	}
 }
 
-bool MetalTranslateShaders(const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,FMetalShaderResult* Result)
+bool MetalTranslateShaders(const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,bool FlipY,FMetalShaderResult* Result)
 {
 	memset(Result,0,sizeof(*Result));
 	static std::once_flag Initialized;
@@ -186,7 +193,7 @@ bool MetalTranslateShaders(const char* VertexGLSL,const char* FragmentGLSL,const
 		glslang::SpvOptions Options;
 		Options.disableOptimizer = true;
 		glslang::GlslangToSpv(*Program.getIntermediate(Languages[Stage]),SPIRV,&Options);
-		if( !ToMSL(SPIRV,(EMetalShaderStage)Stage,Attributes,NumAttributes,FragmentOutputs,Result) )
+		if( !ToMSL(SPIRV,(EMetalShaderStage)Stage,Attributes,NumAttributes,FragmentOutputs,FlipY,Result) )
 		{
 			MetalFreeShaderResult(Result);
 			return false;

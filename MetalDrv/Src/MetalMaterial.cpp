@@ -27,7 +27,7 @@ static TArray<ANSICHAR> ToAnsi(const FString& Source)
 }
 
 // Bumped whenever MetalShader writes different MSL for the same GLSL, so older cache files are not read.
-#define METAL_TRANSLATION_VERSION "MetalShader 1"
+#define METAL_TRANSLATION_VERSION "MetalShader 4"
 
 static QWORD HashText(QWORD Hash,const ANSICHAR* Text)
 {
@@ -61,10 +61,45 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),&VertexText(0)),&FragmentText(0));
 	Hash = (Hash ^ Outputs) * 0x100000001B3ull;
 	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
-	Entry->Program = MetalStartProgram(Backend,&VertexText(0),&FragmentText(0),AttributeNames,MA_Max,Outputs,File.Len() ? appToAnsi(*File) : NULL);
+	Entry->Program = MetalStartProgram(Backend,&VertexText(0),&FragmentText(0),AttributeNames,MA_Max,Outputs,false,File.Len() ? appToAnsi(*File) : NULL);
 	return Entry;
 
 	unguard;
+}
+
+void UMetalRenderDevice::StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment)
+{
+	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),GLSLFullscreenVertexShader),Fragment);
+	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
+	// The GLSL samples the world bottom up as GL stores it, Metal stores it top down.
+	Program.Program = MetalStartProgram(Backend,GLSLFullscreenVertexShader,Fragment,NULL,0,1,true,File.Len() ? appToAnsi(*File) : NULL);
+}
+
+void FMetalPostProgram::Set(const ANSICHAR* Name,const void* Data,INT Size)
+{
+	if( !Program || MetalProgramReady(Program,0) != 1 )
+		return;
+	const FMetalShaderResult* Layout = MetalProgramLayout(Program);
+	// Post shaders keep their uniforms to the fragment stage.
+	if( Uniforms.Num() < Layout->UniformSize[MSS_Fragment] )
+		Uniforms.AddZeroed(Layout->UniformSize[MSS_Fragment] - Uniforms.Num());
+	for( INT i=0; i<Layout->NumUniforms[MSS_Fragment]; i++ )
+	{
+		const FMetalShaderUniform& U = Layout->Uniforms[MSS_Fragment][i];
+		if( strcmp(U.Name,Name) == 0 && U.Offset + Min(Size,U.Size) <= Uniforms.Num() )
+			appMemcpy(&Uniforms(U.Offset),Data,Min(Size,U.Size));
+	}
+}
+
+INT FMetalPostProgram::Slot(const ANSICHAR* Name)
+{
+	if( !Program || MetalProgramReady(Program,0) != 1 )
+		return INDEX_NONE;
+	const FMetalShaderResult* Layout = MetalProgramLayout(Program);
+	for( INT i=0; i<Layout->NumTextures; i++ )
+		if( strcmp(Layout->Textures[i],Name) == 0 )
+			return i;
+	return INDEX_NONE;
 }
 
 UBOOL UMetalRenderDevice::ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait)

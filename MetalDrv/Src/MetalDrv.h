@@ -8,8 +8,10 @@
 //   MetalMaterial.cpp         OpenGLMaterial.cpp         the program cache
 //   MetalResource.cpp         OpenGLResource.cpp         textures and buffers
 //   MetalBackend.mm           (the GL calls)             everything that touches Metal
-// Not ported yet: render targets, the world framebuffer and its post processing (OpenGLPostProcess.cpp,
-// OpenGLFog.cpp), deferred light beams, env map probes and screenshots. Everything draws into the drawable.
+// The world draws into a target of its own, scaled and multisampled like OpenGLDrv's, which the composite
+// of GLSLPostProcess.cpp puts into the drawable. The HUD and menus draw into the drawable after it.
+// Not ported yet: the composite's effects and the passes before it (OpenGLPostProcess.cpp, OpenGLFog.cpp),
+// the overlay for labels drawn within the world, deferred light beams, env map probes and screenshots.
 
 #ifndef HEADER_METALDRV
 #define HEADER_METALDRV
@@ -23,9 +25,6 @@
 #include "GLSLMaterial.h"
 
 class UMetalRenderDevice;
-
-// The first person weapon is drawn into the front of the depth range, as in OpenGLDrv.
-#define MTL_VIEW_MODEL_DEPTH 0.015625f
 
 enum
 {
@@ -61,6 +60,7 @@ class FMetalTextureResource : public FMetalResource, public FGLSLTexture
 {
 public:
 	FMetalTexture*	Texture;
+	FMetalTexture*	Depth;			// Render targets have one.
 	UBOOL			Cube;
 	INT				Format,		// EMetalPixelFormat.
 					Width,
@@ -185,6 +185,7 @@ public:
 		FColor				FogColor;
 
 		FMetalMaterialState	Material;
+		FMetalTextureResource*	RenderTarget;	// NULL for the world or the drawable.
 	};
 
 	UMetalRenderDevice*	RenDev;
@@ -194,8 +195,13 @@ public:
 	INT					SavedStateIndex;
 	EPrecacheMode		PrecacheMode;
 	UBOOL				InWorld,
-						ViewModel;		// Only the first person weapon is left of the world.
+						ViewModel,		// Only the first person weapon is left of the world.
+						WorldDrawn;		// The level reached the world target.
 	FVector				FogUp;
+	FMatrix				ViewWorldToCamera,
+						ViewCameraToScreen;
+	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
+						ViewFogColor;
 
 	TArray<BYTE>		DynamicVertices;
 	INT					DynamicStride,
@@ -246,10 +252,41 @@ public:
 	// FGLSLMaterialHost interface.
 	virtual FMetalTextureResource* CacheTexture(FBaseTexture* Texture);
 
+	// Points draws and clears at the state's target and gives its rect in that target's pixels.
+	void CommitTarget(FSavedState* S,INT* Rect);
+
 private:
 	void Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT NumInstances);
 	INT UseDynamicVertices(FMetalBuffer* Buffer,INT Offset,INT Stride,const FVertexComponent* Components,INT NumComponents);
 	UBOOL CompileMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial);
+};
+
+// A post processing program and what its translation named, see GLSLPostProcess.cpp.
+struct FMetalPostProgram
+{
+	FMetalProgram*	Program;
+	TArray<BYTE>	Uniforms;
+
+	FMetalPostProgram() : Program(NULL) {}
+	// Copies Size bytes into the uniform called Name, when the program has one.
+	void Set(const ANSICHAR* Name,const void* Data,INT Size);
+	void Set(const ANSICHAR* Name,FLOAT Value) { Set(Name,&Value,sizeof(Value)); }
+	void Set(const ANSICHAR* Name,const FPlane& Value) { Set(Name,&Value.X,sizeof(FPlane)); }
+	// The texture slot of the sampler called Name, INDEX_NONE without.
+	INT Slot(const ANSICHAR* Name);
+};
+
+// The world's target, at ResolutionScale of the drawable. With multisampling the drawing goes to separate
+// textures that are resolved into Color and Depth.
+struct FMetalWorld
+{
+	FMetalTexture	*Color,
+					*Depth,
+					*MultisampleColor,
+					*MultisampleDepth;
+	INT				Width,
+					Height,
+					Samples;
 };
 
 class UMetalRenderDevice : public URenderDevice
@@ -258,7 +295,9 @@ class UMetalRenderDevice : public URenderDevice
 
 	UBOOL	UseVSync,
 			ReduceMouseLag,
+			Antialiasing,
 			HeatHaze;
+	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
 	FLOAT	DefaultTexMipBias;
 
@@ -278,6 +317,8 @@ class UMetalRenderDevice : public URenderDevice
 	TMap<DWORD,FMetalProgramEntry*>		Programs;	// By key hash, chained through NextSameHash.
 	TMap<FName,BYTE>					HeatKinds;
 	FMetalBuffer*						QuadIndices;
+	FMetalWorld							World;
+	FMetalPostProgram					Composite;
 
 	UMetalRenderDevice();
 	void StaticConstructor();
@@ -302,6 +343,11 @@ class UMetalRenderDevice : public URenderDevice
 	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment);
 	// Without Wait an unfinished program returns 0 and its draws are skipped.
 	UBOOL ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait);
+	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment);
+	void CreateWorld(INT Width,INT Height,INT Samples);
+	void DestroyWorld();
+	// Puts the world into the drawable, see GLSLCompositeFragmentShader.
+	void PostProcess(FLOAT Gamma);
 };
 
 #define AUTO_INITIALIZE_REGISTRANTS_METALDRV UMetalRenderDevice::StaticClass();

@@ -15,13 +15,15 @@ FMetalResource::~FMetalResource()
 }
 
 FMetalTextureResource::FMetalTextureResource(UMetalRenderDevice* InRenDev,QWORD InCacheId)
-:	FMetalResource(InRenDev,InCacheId), Texture(NULL), Cube(0), Format(MPF_BGRA8), Width(0), Height(0), NumMips(0)
+:	FMetalResource(InRenDev,InCacheId), Texture(NULL), Depth(NULL), Cube(0), Format(MPF_BGRA8), Width(0), Height(0), NumMips(0)
 {}
 
 FMetalTextureResource::~FMetalTextureResource()
 {
 	if( Texture )
 		MetalReleaseTexture(Texture);
+	if( Depth )
+		MetalReleaseTexture(Depth);
 }
 
 void FMetalTextureResource::Allocate(UBOOL InCube,INT InFormat,INT InWidth,INT InHeight,INT InNumMips)
@@ -96,9 +98,24 @@ void FMetalTextureResource::Cache(FBaseTexture* Source)
 		SourceHeight	= Source->GetHeight();
 	CachedRevision = Source->GetRevision();
 
-	// Render targets come with the scene textures, until then SetRenderTarget turns them down.
+	// Drawn into with depth of its own, and read like any texture afterwards. Metal keeps it top down like D3D.
 	if( Source->GetRenderTargetInterface() )
+	{
+		if( Texture && Depth && Width == SourceWidth && Height == SourceHeight )
+			return;
+		if( Texture )
+			MetalReleaseTexture(Texture);
+		if( Depth )
+			MetalReleaseTexture(Depth);
+		Cube	= 0;
+		Format	= MPF_BGRA8;
+		Width	= SourceWidth;
+		Height	= SourceHeight;
+		NumMips	= 1;
+		Texture	= MetalCreateTarget(RenDev->Backend,MPF_BGRA8,Width,Height,1);
+		Depth	= MetalCreateTarget(RenDev->Backend,MPF_Depth,Width,Height,1);
 		return;
+	}
 
 	if( FCompositeTexture* Composite = Source->GetCompositeTextureInterface() )
 	{

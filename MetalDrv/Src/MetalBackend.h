@@ -21,6 +21,7 @@ enum
 	METAL_MAX_ATTRIBUTES	= 16,
 	METAL_MAX_STREAMS		= 9,	// Eight vertex streams and the instances.
 	METAL_MAX_TEXTURES		= METAL_MAX_SHADER_TEXTURES,
+	METAL_MAX_COLOR_TARGETS	= 3,
 };
 
 // Creates the device, the queue and the CAMetalLayer of the window, which needs SDL_WINDOW_METAL.
@@ -36,8 +37,8 @@ void MetalSetPresentMode(FMetalBackend* B,bool VSync,bool LowLatency);
 // Waits for a free frame slot and takes the layer's next drawable at the window's pixel size, which
 // Width and Height receive. False when there is none to draw into, like a minimised window.
 bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height);
-// Clears the parts asked for within Rect, in drawable pixels from the top left. A clear of the whole
-// drawable before the pass's first draw is its load action, others are drawn.
+// Clears the parts asked for within Rect, in the target's pixels from the top left. A clear of the whole
+// target before its pass's first draw is the load action, others are drawn.
 void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,bool Depth,float DepthValue,const int* Rect);
 // Ends the open pass, presents the drawable and commits the frame.
 void MetalEndFrame(FMetalBackend* B);
@@ -58,9 +59,30 @@ enum EMetalPixelFormat
 	MPF_BC1,
 	MPF_BC2,
 	MPF_BC3,
+	// Only for targets.
+	MPF_RGBA8,
+	MPF_RG8,
+	MPF_RG11B10F,
+	MPF_RGB10A2,
+	MPF_Depth,
 };
 
 FMetalTexture* MetalCreateTexture(FMetalBackend* B,bool Cube,EMetalPixelFormat Format,int Width,int Height,int NumMips);
+// A texture to draw into, which shaders can read when it has one sample.
+FMetalTexture* MetalCreateTarget(FMetalBackend* B,EMetalPixelFormat Format,int Width,int Height,int Samples);
+
+// Where draws and clears go. Multisampled textures are resolved into Resolve and DepthResolve whenever
+// a pass into them ends.
+struct FMetalTarget
+{
+	int				NumColors;
+	FMetalTexture*	Color[METAL_MAX_COLOR_TARGETS];
+	FMetalTexture*	Resolve[METAL_MAX_COLOR_TARGETS];
+	FMetalTexture*	Depth;
+	FMetalTexture*	DepthResolve;
+};
+// NULL is the drawable, with a depth texture of its size.
+void MetalSetTarget(FMetalBackend* B,const FMetalTarget* Target);
 // Writes a mip of a face, 0 to 5 for a cube. Pitch is the bytes per row, or per row of blocks.
 void MetalUploadTexture(FMetalTexture* Texture,int Face,int Mip,int X,int Y,int Width,int Height,const void* Data,int Pitch);
 void MetalReleaseTexture(FMetalTexture* Texture);
@@ -73,7 +95,7 @@ void MetalSaveCache(FMetalBackend* B);
 
 // Translates the GLSL pair as MetalTranslateShaders does and compiles it, on a background thread. The
 // translation is read from CacheFile when a former run wrote it there, and written there otherwise.
-FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,const char* CacheFile);
+FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,bool FlipY,const char* CacheFile);
 // 1 once the program can draw, 0 while it is built, -1 when that failed. Wait blocks until it is known.
 int MetalProgramReady(FMetalProgram* Program,bool Wait);
 // What the translation found, once the program is ready. The sources are gone by then.
@@ -147,7 +169,7 @@ struct FMetalDraw
 	int						Cull;			// EMetalCull, front faces wind counterclockwise as in GL.
 	float					DepthBias,		// In units of the smallest depth step, like glPolygonOffset's.
 							DepthSlope;
-	// In drawable pixels from the top left, and the depth range.
+	// In the target's pixels from the top left, and the depth range.
 	int						Viewport[4];
 	float					DepthNear,
 							DepthFar;
