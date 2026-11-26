@@ -324,6 +324,7 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 			ScreenSpaceReflections,
 			GlobalIllumination,
 			VolumetricFog,
+			DepthOfField,
 			HeatHaze;
 	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
@@ -351,13 +352,15 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 										OcclusionResolve,
 										Indirect,
 										Resolve,
-										Volumetric;
+										Volumetric,
+										DepthOfFieldPass;
 	FMetalPostTarget					OcclusionTarget,
 										OcclusionHistory[2],	// Occlusion averaged over frames, alternating.
 										IndirectTarget,			// Light bounced off nearby surfaces at half the world size.
 										IndirectHistory[2],
 										ScatteringTarget,		// Light scattered by the fog at half the world size.
-										ScatterHistory[2];
+										ScatterHistory[2],
+										FocusTarget;			// The lit world with its signed circle of confusion in alpha.
 	FGLSLFog							Fog;
 	FMetalTexture						*ShadowAtlas,			// Distance maps of static lights, as fractions of their radius.
 										*SunShadow;				// Where the sun's shadow begins along its axis, world anchored and wrapping.
@@ -396,7 +399,7 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra);
 	void DestroyWorld();
 	// Puts the world into the drawable through the passes the settings and the view allow, see GLSLPostProcess.cpp.
-	void PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,const FGLSLFogLights* FogLights);
+	void PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FGLSLFogLights* FogLights,const FPlane* Blasts);
 	// FGLSLFogHost interface.
 	virtual void FlushShadows();
 	virtual void UploadShadowRow(INT X,INT Y,const FLOAT* Row);

@@ -154,7 +154,9 @@ void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLO
 		return;
 	INT Rect[4];
 	CommitTarget(CurrentState,Rect);
-	MetalClear(RenDev->Backend,UseColor != 0,Color.R / 255.f,Color.G / 255.f,Color.B / 255.f,Color.A / 255.f,UseDepth != 0,Depth,Rect);
+	// The world's alpha is the heat haze mask, nothing is hot yet.
+	FLOAT Alpha = InWorld && !CurrentState->RenderTarget ? 0.f : Color.A / 255.f;
+	MetalClear(RenDev->Backend,UseColor != 0,Color.R / 255.f,Color.G / 255.f,Color.B / 255.f,Alpha,UseDepth != 0,Depth,Rect);
 }
 
 void FMetalRenderInterface::BeginWorld()
@@ -203,7 +205,12 @@ void FMetalRenderInterface::EndWorld()
 	if( ViewValid && RenDev->ContactShadows )
 		Light = View.PickShadowLight(Viewport,ViewWorldToCamera);
 	FLOAT Gamma = ParseParam(appCmdLine(),TEXT("NOGAMMA")) ? 1.f : Viewport->GetOuterUClient()->Gamma;
-	RenDev->PostProcess(ViewValid,Light,Gamma,ViewValid && RenDev->VolumetricFog ? RenDev->PickFogLights(Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog) : NULL);
+	FPlane BlastWaves[2 * HEAT_BLASTS];
+	appMemzero(BlastWaves,sizeof(BlastWaves));
+	if( ViewValid && RenDev->HeatHaze )
+		View.PickBlasts(Viewport,ViewWorldToCamera,BlastWaves);
+	RenDev->PostProcess(ViewValid,Light,Gamma,ViewValid && RenDev->DepthOfField ? View.PickFocus(Viewport,ViewWorldToCamera) : 0.f,
+		ViewValid && RenDev->VolumetricFog ? RenDev->PickFogLights(Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog) : NULL,BlastWaves);
 	View.WorldLights.Empty();
 	INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
 	MetalSetTarget(RenDev->Backend,NULL);
@@ -626,7 +633,9 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	// Particles pass camera space vertices with no view transform, they keep the up of the view before them.
 	if( S->WorldToCamera != FMatrix::Identity )
 		FogUp = S->WorldToCamera.TransformNormal(FVector(0,0,1)).SafeNormal();
-	Scene.FogUp				= FPlane(FogUp,0.f);
+	// W tells solid draws they are in the world, where they put out the heat of what they cover.
+	UBOOL WorldTarget = InWorld && !S->RenderTarget;
+	Scene.FogUp				= FPlane(FogUp,WorldTarget ? 1.f : 0.f);
 	INT NumLights = 0;
 	for( INT i=0; i<GLSL_MAX_LIGHTS; i++ )
 	{
@@ -667,7 +676,25 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 		D.DepthBias		= Bias * 16777216.f;
 	}
 
+	// The world's alpha is the heat haze mask. Hot draws add to it and solid ones clear it, as the level's draw
+	// order may put the lava under a floor before the floor. Blended ones in front, like smoke, leave it. The mask
+	// covers every target, and of the blended draws only those that scale what is beneath them change the
+	// reflection's alpha, so they keep writing.
+	UBOOL	Scales = M.DstBlend == GB_SrcColor || (M.SrcBlend == GB_Zero && M.DstBlend == GB_OneMinusSrcColor),
+			AlphaMask = !WorldTarget || !RenDev->HeatHaze || M.Heat || !D.Blend || Scales;
+	if( !AlphaMask )
+		for( INT i=0; i<METAL_MAX_COLOR_TARGETS; i++ )
+			D.MaskOff[i] = MCH_Alpha;
 	MetalDraw(RenDev->Backend,&D);
+
+	// The mask that keeps blended draws off the heat haze covers every target, so a puddle's reflectivity is
+	// drawn once more into the reflection's alpha alone.
+	if( M.Reflectivity && !AlphaMask && RenDev->ScreenSpaceReflections && RenDev->World.Extra[0] )
+	{
+		D.MaskOff[0] = D.MaskOff[2] = MCH_All;
+		D.MaskOff[1] = MCH_Red | MCH_Green | MCH_Blue;
+		MetalDraw(RenDev->Backend,&D);
+	}
 
 	// Leaves and other cutouts blended without depth are drawn again into depth where mostly opaque, so the
 	// post processing sees them. Only the perspective world's depth feeds it.
@@ -675,7 +702,8 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	{
 		FLOAT AlphaRef = Max(M.AlphaRef,0.5f);
 		PutUniform(Uniforms,P->Uniforms[MU_AlphaRef],&AlphaRef,sizeof(FLOAT));
-		D.NoColor		= 1;
+		for( INT i=0; i<METAL_MAX_COLOR_TARGETS; i++ )
+			D.MaskOff[i] = MCH_All;
 		D.Blend			= 0;
 		D.DepthWrite	= 1;
 		MetalDraw(RenDev->Backend,&D);

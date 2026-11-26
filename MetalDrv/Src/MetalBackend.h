@@ -135,6 +135,7 @@ struct FMetalStream
 };
 
 enum EMetalPrimitive { MP_Triangles, MP_TriangleStrip, MP_Lines, MP_Points };
+enum EMetalChannel { MCH_Red = 1, MCH_Green = 2, MCH_Blue = 4, MCH_Alpha = 8, MCH_All = 15 };
 enum EMetalCull { MC_None, MC_Front, MC_Back };
 
 struct FMetalDraw
@@ -166,8 +167,8 @@ struct FMetalDraw
 	FMetalTexture*			Textures[METAL_MAX_TEXTURES];
 	unsigned char			SamplerFlags[METAL_MAX_TEXTURES];	// EGLSLSamplerFlags bits.
 
-	bool					Blend,
-							NoColor;		// Only depth is written.
+	bool					Blend;
+	unsigned char			MaskOff[METAL_MAX_COLOR_TARGETS];	// Channels of each target left alone, see EMetalChannel.
 	unsigned char			SrcBlend,		// In EGLSLBlend's order.
 							DstBlend;
 	bool					DepthTest,		// Less or equal, otherwise always.

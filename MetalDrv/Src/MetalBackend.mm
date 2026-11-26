@@ -751,8 +751,8 @@ struct FPipelineKey
 	FMetalVertexAttribute	Attributes[METAL_MAX_ATTRIBUTES];
 	int						Strides[METAL_MAX_STREAMS];
 	unsigned short			PerInstance;
-	bool					Blend,
-							NoColor;
+	bool					Blend;
+	unsigned char			MaskOff[METAL_MAX_COLOR_TARGETS];
 	unsigned char			SrcBlend,
 							DstBlend;
 	FMetalFormats			Formats;
@@ -773,7 +773,7 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 			Key.PerInstance |= 1 << i;
 	}
 	Key.Blend		= D->Blend;
-	Key.NoColor		= D->NoColor;
+	memcpy(Key.MaskOff,D->MaskOff,sizeof(Key.MaskOff));
 	Key.SrcBlend	= D->Blend ? D->SrcBlend : 0;
 	Key.DstBlend	= D->Blend ? D->DstBlend : 0;
 	Key.Formats		= B->Formats;
@@ -828,8 +828,9 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 		{
 			MTLRenderPipelineColorAttachmentDescriptor* Color = Desc.colorAttachments[i];
 			Color.pixelFormat = Key.Formats.Color[i];
-			if( Key.NoColor )
-				Color.writeMask = MTLColorWriteMaskNone;
+			unsigned Off = Key.MaskOff[i];
+			Color.writeMask = ((Off & MCH_Red) ? 0 : MTLColorWriteMaskRed) | ((Off & MCH_Green) ? 0 : MTLColorWriteMaskGreen)
+				| ((Off & MCH_Blue) ? 0 : MTLColorWriteMaskBlue) | ((Off & MCH_Alpha) ? 0 : MTLColorWriteMaskAlpha);
 			if( Key.Blend && Color.pixelFormat != MTLPixelFormatInvalid )
 			{
 				Color.blendingEnabled				= YES;

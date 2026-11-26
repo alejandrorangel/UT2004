@@ -33,14 +33,14 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("ScreenSpaceReflections"),RF_Public)UBoolProperty(CPP_PROPERTY(ScreenSpaceReflections),TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("GlobalIllumination"),RF_Public)UBoolProperty(CPP_PROPERTY(GlobalIllumination),TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("VolumetricFog"),	RF_Public)UBoolProperty(CPP_PROPERTY(VolumetricFog),	TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("DepthOfField"),	RF_Public)UBoolProperty(CPP_PROPERTY(DepthOfField),		TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("HeatHaze"),		RF_Public)UBoolProperty(CPP_PROPERTY(HeatHaze),			TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
 	UseVSync = 0;
 	ReduceMouseLag = 1;
-	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = 1;
+	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = DepthOfField = HeatHaze = 1;
 	ResolutionScale = 100;
-	// The heat haze is a post process, which this device does not have yet.
-	HeatHaze = 0;
 }
 
 UBOOL UMetalRenderDevice::Init()
@@ -98,6 +98,7 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		StartPostProgram(Indirect,GLSLIndirectFragmentShader);
 		StartPostProgram(Resolve,GLSLResolveFragmentShader);
 		StartPostProgram(Volumetric,GLSLVolumetricFragmentShader);
+		StartPostProgram(DepthOfFieldPass,GLSLDepthOfFieldFragmentShader);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -123,7 +124,7 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 			MetalReleaseTexture(SunShadow);
 		ShadowAtlas = SunShadow = NULL;
 		FlushShadows();
-		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric };
+		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass };
 		for( INT i=0; i<ARRAY_COUNT(Posts); i++ )
 		{
 			if( Posts[i]->Program )
@@ -296,7 +297,7 @@ void UMetalRenderDevice::CreatePostTarget(FMetalPostTarget& Target,INT Width,INT
 void UMetalRenderDevice::DestroyPostTargets()
 {
 	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1],
-		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1] };
+		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget };
 	for( INT i=0; i<ARRAY_COUNT(Targets); i++ )
 	{
 		if( Targets[i]->Texture )
@@ -398,11 +399,11 @@ FMetalTexture* UMetalRenderDevice::Accumulate(FMetalPostProgram& P,FMetalPostTar
 // As OpenGLDrv's PostProcess, with the passes ported so far: ambient occlusion and contact shadows from the
 // depth, then the composite, which scales the world to the drawable and applies the gamma, so it works
 // without OS gamma ramps and leaves the HUD and menus alone.
-void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,const FGLSLFogLights* FogLights)
+void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FGLSLFogLights* FogLights,const FPlane* Blasts)
 {
 	guard(UMetalRenderDevice::PostProcess);
 
-	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric };
+	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass };
 	for( INT i=0; i<ARRAY_COUNT(Needed); i++ )
 		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 )
 			return;
@@ -472,13 +473,18 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	FMetalTexture* ScatterTexture = FogLights ? Accumulate(Resolve,ScatteringTarget,ScatterHistory,ScatterHistoryValid,MPF_RG11B10F,Proj,Reproject) : World.Color;
 	FrameViewValid = ViewValid;
 
+	// A thin lens in front of a 24 mm high frame at f/1.4, which at this wide view blurs only gently.
+	// The circle of confusion is limited to 1% of the height. A unit is 1.905 cm. Focusing closer than
+	// twice the focal length would leave no image.
+	UBOOL	Defocus = FocusDistance > 0.f;
+	FLOAT	FocalLength = 12.f / Proj.Y,
+			FocusMM = Max(FocusDistance * 19.05f,FocalLength * 2.f);
+	FVector	Focus(Defocus ? Square(FocalLength) / 1.4f / (FocusMM - FocalLength) / 24.f * World.Height : 0.f,FocusDistance,0.01f * World.Height);
 	FPlane	Params(1.f / Max(Gamma,0.1f),DepthPasses ? 1.f : 0.f,Bounce ? 1.f : 0.f,Reflections ? 1.f : 0.f);
-	FVector	Focus(0.f,0.f,0.01f * World.Height);
 	DWORD	Seed = FrameCount;
 	FPlane	Fog = ViewFog;
-	FPlane	Haze(0.f,(FLOAT)fmod(appSeconds(),1024.0),0.f,0.f);
-	FPlane	Blasts[2 * HEAT_BLASTS];
-	appMemzero(Blasts,sizeof(Blasts));
+	// The time wraps so the waves keep their precision, a jump every quarter hour goes unseen.
+	FPlane	Haze(ViewValid && HeatHaze ? 1.f : 0.f,(FLOAT)fmod(appSeconds(),1024.0),0.f,0.f);
 	FMetalPostProgram& P = Composite;
 	P.Set("Proj",Proj);
 	P.Set("Params",Params);
@@ -489,7 +495,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	P.Set("Fog",Fog);
 	P.Set("FogColor",&RI.ViewFogColor.X,sizeof(FVector));
 	P.Set("Haze",&Haze.X,2 * sizeof(FLOAT));
-	P.Set("Blasts",Blasts,sizeof(Blasts));
+	P.Set("Blasts",Blasts,2 * HEAT_BLASTS * sizeof(FPlane));
 	P.Set("Reproject",&Reproject.M[0][0],sizeof(FMatrix));
 	P.Set("PrevProj",PrevProj);
 	P.Set("Motion",0.f);
@@ -501,7 +507,18 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 		{ "Scattering", ScatterTexture }, { "Indirect", IndirectTexture },
 		{ "Albedo", World.Extra[MET_Albedo] ? World.Extra[MET_Albedo] : World.Color },
 	};
-	DrawFullscreen(P,NULL,DrawableWidth,DrawableHeight,Inputs,ARRAY_COUNT(Inputs));
+	if( Defocus )
+	{
+		CreatePostTarget(FocusTarget,World.Width,World.Height,MPF_RGBA8);
+		DrawFullscreen(P,FocusTarget.Texture,FocusTarget.Width,FocusTarget.Height,Inputs,ARRAY_COUNT(Inputs));
+		DepthOfFieldPass.Set("Params",Params);
+		DepthOfFieldPass.Set("Focus",&Focus.X,sizeof(FVector));
+		DepthOfFieldPass.Set("Seed",&Seed,sizeof(Seed));
+		FMetalPostInput Blur[] = { { "Frame", FocusTarget.Texture }, { "Depth", World.Depth } };
+		DrawFullscreen(DepthOfFieldPass,NULL,DrawableWidth,DrawableHeight,Blur,ARRAY_COUNT(Blur));
+	}
+	else
+		DrawFullscreen(P,NULL,DrawableWidth,DrawableHeight,Inputs,ARRAY_COUNT(Inputs));
 	if( ViewValid )
 	{
 		PrevWorldToCamera	= WorldToCamera;
