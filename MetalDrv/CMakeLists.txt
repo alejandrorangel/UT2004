@@ -9,7 +9,7 @@ foreach(p spirv_cross_core spirv_cross_glsl spirv_cross_msl)
   find_package(${p} CONFIG REQUIRED)
 endforeach()
 target_link_libraries(MetalBackend PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits spirv-cross-msl)
-target_link_libraries(MetalBackend PUBLIC SDL3::SDL3 "-framework Metal" "-framework QuartzCore" "-framework Foundation")
+target_link_libraries(MetalBackend PUBLIC SDL3::SDL3 "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework Foundation")
 
 ut_module(MetalDrv SHARED
   SOURCES MetalDrv.cpp MetalMaterial.cpp MetalRenderDevice.cpp MetalRenderInterface.cpp MetalResource.cpp

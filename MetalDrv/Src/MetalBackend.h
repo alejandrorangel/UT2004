@@ -191,4 +191,10 @@ struct FMetalDraw
 
 void MetalDraw(FMetalBackend* B,const FMetalDraw* Draw);
 
+// Whether MetalFX's spatial scaler runs on this GPU.
+bool MetalSupportsUpscaling(FMetalBackend* B);
+// Scales Input, a gamma encoded colour, up to Width by Height with MetalFX. Returns the result, which the
+// backend owns and keeps until the next call with another size.
+FMetalTexture* MetalUpscale(FMetalBackend* B,FMetalTexture* Input,int Width,int Height);
+
 #endif

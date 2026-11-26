@@ -94,7 +94,7 @@ void FMetalRenderInterface::SetViewport(INT X,INT Y,INT Width,INT Height)
 
 // As OpenGLDrv's CommitTarget. A render target takes the viewport as it is. The world, the overlay and the
 // drawable map the viewport's pixels onto theirs, which are more on a Retina display and fewer for a scaled world.
-void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverlay)
+UBOOL FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverlay)
 {
 	FMetalTarget	Target;
 	appMemzero(&Target,sizeof(Target));
@@ -109,9 +109,10 @@ void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverla
 		Rect[1] = S->ViewportY;
 		Rect[2] = S->ViewportWidth;
 		Rect[3] = S->ViewportHeight;
-		return;
+		return 0;
 	}
-	INT MainWidth = RenDev->DrawableWidth, MainHeight = RenDev->DrawableHeight;
+	INT		MainWidth = RenDev->DrawableWidth, MainHeight = RenDev->DrawableHeight;
+	UBOOL	BottomUp = 1;
 	if( ToOverlay )
 	{
 		FMetalPostTarget& Overlay = RenDev->OverlayTarget;
@@ -143,16 +144,21 @@ void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverla
 		MainHeight	= World.Height;
 	}
 	else
+	{
 		MetalSetTarget(RenDev->Backend,NULL);
+		BottomUp = 0;
+	}
 	INT	SW = Max(Viewport->SizeX,1), SH = Max(Viewport->SizeY,1),
 		X0 = S->ViewportX * MainWidth / SW,
 		Y0 = S->ViewportY * MainHeight / SH,
 		X1 = ((S->ViewportX + S->ViewportWidth) * MainWidth + SW - 1) / SW,
 		Y1 = ((S->ViewportY + S->ViewportHeight) * MainHeight + SH - 1) / SH;
 	Rect[0] = X0;
-	Rect[1] = Y0;
+	// A bottom up target has the view's top rows at its bottom.
+	Rect[1] = BottomUp ? MainHeight - Y1 : Y0;
 	Rect[2] = X1 - X0;
 	Rect[3] = Y1 - Y0;
+	return BottomUp;
 }
 
 void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLOAT Depth,UBOOL UseStencil,DWORD Stencil)
@@ -668,8 +674,8 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	D.Uniforms		= P->UniformSize ? &Uniforms(0) : NULL;
 	D.UniformSize	= P->UniformSize;
 
-	// Where the draw goes. Metal keeps render targets top down like D3D, so nothing is flipped.
-	CommitTarget(S,D.Viewport,ToOverlay);
+	// Where the draw goes. Metal keeps render targets top down like D3D, the world is flipped to GL's bottom up.
+	UBOOL BottomUp = CommitTarget(S,D.Viewport,ToOverlay);
 	D.DepthNear	= 0.f;
 	D.DepthFar	= 1.f;
 	// The weapon gets the front of the depth range, so walls never cut into it.
@@ -683,8 +689,9 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	appMemzero(&Scene,sizeof(Scene));
 	Scene.WorldToCamera		= S->WorldToCamera;
 	Scene.CameraToScreen	= S->CameraToScreen;
-	// D3D pixel centres sit on integer coordinates.
-	Scene.ClipAdjust		= FPlane(1.f,0.f,1.f / Max(D.Viewport[2],1),-1.f / Max(D.Viewport[3],1));
+	// D3D pixel centres sit on integer coordinates. The world is drawn upside down, see MetalDrv.h.
+	FLOAT Flip = BottomUp ? -1.f : 1.f;
+	Scene.ClipAdjust		= FPlane(Flip,0.f,1.f / Max(D.Viewport[2],1),-Flip / Max(D.Viewport[3],1));
 	Scene.Fog				= FPlane(S->FogStart,S->FogEnd,S->FogEnabled ? 1.f : 0.f,0.f);
 	Scene.FogColor			= S->FogColor.Plane();
 	Scene.Options			= FPlane(S->UseDynamicLighting ? 1.f : 0.f,S->UseStaticLighting ? 1.f : 0.f,S->LightingModulate2X ? 1.f : 0.f,RenDev->FrameCount & 1023);
@@ -732,8 +739,8 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	}
 	D.DepthTest		= M.ZTest != 0;
 	D.DepthWrite	= M.ZWrite != 0;
-	// D3D culls by on screen winding.
-	D.Cull			= (M.TwoSided || S->CullMode == CM_None) ? MC_None : S->CullMode == CM_CW ? MC_Back : MC_Front;
+	// D3D culls by on screen winding, the flip reverses it.
+	D.Cull			= (M.TwoSided || S->CullMode == CM_None) ? MC_None : (S->CullMode == CM_CW) != (BottomUp != 0) ? MC_Back : MC_Front;
 	if( S->ZBias )
 	{
 		// D3D9Drv's depth bias, the units are one 24 bit depth step.

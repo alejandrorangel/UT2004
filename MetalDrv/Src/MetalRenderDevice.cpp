@@ -35,13 +35,15 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("VolumetricFog"),	RF_Public)UBoolProperty(CPP_PROPERTY(VolumetricFog),	TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DepthOfField"),	RF_Public)UBoolProperty(CPP_PROPERTY(DepthOfField),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("HeatHaze"),		RF_Public)UBoolProperty(CPP_PROPERTY(HeatHaze),			TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("Upscaling"),		RF_Public)UBoolProperty(CPP_PROPERTY(Upscaling),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
 	// Offline play has no frame rate cap, so without vsync the GPU draws frames the display never shows.
 	UseVSync = 1;
 	ReduceMouseLag = 1;
-	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = DepthOfField = HeatHaze = 1;
-	ResolutionScale = 100;
+	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = DepthOfField = HeatHaze = Upscaling = 1;
+	// About half the pixels, which MetalFX scales up close to the native look for half the work of every effect.
+	ResolutionScale = 67;
 }
 
 UBOOL UMetalRenderDevice::Init()
@@ -85,22 +87,24 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 			return 0;
 		}
 		GpuName		= appFromAnsi(Name);
-		SupportsBC	= MetalSupportsBC(Backend);
-		debugf(TEXT("MetalDrv: %s, BC textures %i"),*GpuName,SupportsBC);
+		SupportsBC			= MetalSupportsBC(Backend);
+		SupportsUpscaling	= MetalSupportsUpscaling(Backend);
+		debugf(TEXT("MetalDrv: %s, BC textures %i, MetalFX %i"),*GpuName,SupportsBC,SupportsUpscaling);
 		// Beside OpenGLDrv's, in the folder the game writes to: the home folder's or, with -nohomedir, the install's.
 		FString Base = GFileManager->CalcHomeDir();
 		if( Base.Right(1) != PATH_SEPARATOR )
 			Base += PATH_SEPARATOR;
 		ShaderCacheDirectory = Base + TEXT("..") PATH_SEPARATOR TEXT("ShaderCache") PATH_SEPARATOR TEXT("Metal");
 		MetalSetCacheDirectory(Backend,appToAnsi(*ShaderCacheDirectory));
-		StartPostProgram(Composite,GLSLCompositeFragmentShader);
+		StartPostProgram(Composite,GLSLCompositeFragmentShader,1);
 		StartPostProgram(Occlusion,GLSLOcclusionFragmentShader);
 		StartPostProgram(OcclusionResolve,GLSLOcclusionResolveFragmentShader);
 		StartPostProgram(Indirect,GLSLIndirectFragmentShader);
 		StartPostProgram(Resolve,GLSLResolveFragmentShader);
 		StartPostProgram(Volumetric,GLSLVolumetricFragmentShader);
-		StartPostProgram(DepthOfFieldPass,GLSLDepthOfFieldFragmentShader);
-		StartPostProgram(OverlayPass,GLSLOverlayFragmentShader);
+		StartPostProgram(DepthOfFieldPass,GLSLDepthOfFieldFragmentShader,1);
+		StartPostProgram(OverlayPass,GLSLOverlayFragmentShader,1);
+		StartPostProgram(CopyPass,GLSLCopyFragmentShader,1);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -126,12 +130,14 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 			MetalReleaseTexture(SunShadow);
 		ShadowAtlas = SunShadow = NULL;
 		FlushShadows();
-		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass };
+		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass, &CopyPass };
 		for( INT i=0; i<ARRAY_COUNT(Posts); i++ )
 		{
 			if( Posts[i]->Program )
 				MetalReleaseProgram(Posts[i]->Program);
-			Posts[i]->Program = NULL;
+			if( Posts[i]->Direct )
+				MetalReleaseProgram(Posts[i]->Direct);
+			Posts[i]->Program = Posts[i]->Direct = NULL;
 		}
 		MetalDestroy(Backend);
 		Backend = NULL;
@@ -377,7 +383,7 @@ void UMetalRenderDevice::CreatePostTarget(FMetalPostTarget& Target,INT Width,INT
 void UMetalRenderDevice::DestroyPostTargets()
 {
 	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1],
-		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget, &OverlayTarget };
+		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget, &OverlayTarget, &ScaledTarget };
 	for( INT i=0; i<ARRAY_COUNT(Targets); i++ )
 	{
 		if( Targets[i]->Texture )
@@ -426,7 +432,7 @@ void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Targ
 {
 	static FMetalDraw D;
 	appMemzero(&D,sizeof(D));
-	D.Program		= P.Program;
+	D.Program		= !Target && P.Direct ? P.Direct : P.Program;
 	D.Primitive		= MP_Triangles;
 	D.Count			= 3;
 	D.Uniforms		= P.Uniforms.Num() ? &P.Uniforms(0) : NULL;
@@ -486,9 +492,9 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 {
 	guard(UMetalRenderDevice::PostProcess);
 
-	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass };
+	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass, &CopyPass };
 	for( INT i=0; i<ARRAY_COUNT(Needed); i++ )
-		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 )
+		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 || (Needed[i]->Direct && MetalProgramReady(Needed[i]->Direct,1) != 1) )
 			return;
 	FMetalRenderInterface&	RI = RenderInterface;
 	FMatrix					CameraToScreen = RI.ViewCameraToScreen,
@@ -590,6 +596,14 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 		{ "Scattering", ScatterTexture }, { "Indirect", IndirectTexture },
 		{ "Albedo", World.Extra[MET_Albedo] ? World.Extra[MET_Albedo] : World.Color },
 	};
+	// A world smaller than the drawable is finished at its own size and scaled up by MetalFX, otherwise the
+	// last pass stretches it into the drawable like OpenGLDrv.
+	UBOOL			Upscale = Upscaling && SupportsUpscaling && (World.Width < DrawableWidth || World.Height < DrawableHeight);
+	if( Upscale )
+		CreatePostTarget(ScaledTarget,World.Width,World.Height,MPF_BGRA8);
+	FMetalTexture*	Final = Upscale ? ScaledTarget.Texture : NULL;
+	INT				FinalWidth = Upscale ? World.Width : DrawableWidth,
+					FinalHeight = Upscale ? World.Height : DrawableHeight;
 	if( Defocus )
 	{
 		CreatePostTarget(FocusTarget,World.Width,World.Height,MPF_RGBA8);
@@ -598,10 +612,16 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 		DepthOfFieldPass.Set("Focus",&Focus.X,sizeof(FVector));
 		DepthOfFieldPass.Set("Seed",&Seed,sizeof(Seed));
 		FMetalPostInput Blur[] = { { "Frame", FocusTarget.Texture }, { "Depth", World.Depth } };
-		DrawFullscreen(DepthOfFieldPass,NULL,DrawableWidth,DrawableHeight,Blur,ARRAY_COUNT(Blur));
+		DrawFullscreen(DepthOfFieldPass,Final,FinalWidth,FinalHeight,Blur,ARRAY_COUNT(Blur));
 	}
 	else
-		DrawFullscreen(P,NULL,DrawableWidth,DrawableHeight,Inputs,ARRAY_COUNT(Inputs));
+		DrawFullscreen(P,Final,FinalWidth,FinalHeight,Inputs,ARRAY_COUNT(Inputs));
+	if( Upscale )
+	{
+		FMetalTexture* Upscaled = MetalUpscale(Backend,ScaledTarget.Texture,DrawableWidth,DrawableHeight);
+		FMetalPostInput Copy[] = { { "Frame", Upscaled ? Upscaled : ScaledTarget.Texture } };
+		DrawFullscreen(CopyPass,NULL,DrawableWidth,DrawableHeight,Copy,ARRAY_COUNT(Copy));
+	}
 	if( RI.OverlayUsed )
 	{
 		FMetalPostInput Overlay[] = { { "Frame", OverlayTarget.Texture } };

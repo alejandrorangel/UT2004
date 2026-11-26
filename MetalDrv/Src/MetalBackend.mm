@@ -1,6 +1,7 @@
 // See MetalBackend.h. Built with ARC, so the Metal objects held here are released with their owners.
 
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_metal.h>
@@ -105,6 +106,9 @@ struct FMetalBackend
 	id<MTLLibrary>				ClearLibrary = nil;
 
 	dispatch_group_t			Compiles = dispatch_group_create();
+	id<MTLFXSpatialScaler>		Scaler = nil;
+	FMetalTexture				Upscaled = {};
+
 	bool						CaptureRequested = false,
 								Captured = false;
 	id<MTLBuffer>				Capture = nil;
@@ -993,4 +997,49 @@ void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
 	}
 	else
 		[E drawPrimitives:Type vertexStart:D->First vertexCount:D->Count instanceCount:Instances];
+}
+
+bool MetalSupportsUpscaling(FMetalBackend* B)
+{
+	return [MTLFXSpatialScalerDescriptor supportsDevice:B->Device];
+}
+
+FMetalTexture* MetalUpscale(FMetalBackend* B,FMetalTexture* Input,int Width,int Height)
+{
+	if( !B->Commands )
+		return nullptr;
+	id<MTLTexture> In = Input->Texture;
+	if( !B->Scaler || B->Scaler.inputWidth != In.width || B->Scaler.inputHeight != In.height
+	||	B->Scaler.outputWidth != (NSUInteger)Width || B->Scaler.outputHeight != (NSUInteger)Height || B->Scaler.colorTextureFormat != In.pixelFormat )
+	{
+		MTLFXSpatialScalerDescriptor* Desc = [MTLFXSpatialScalerDescriptor new];
+		Desc.inputWidth				= In.width;
+		Desc.inputHeight			= In.height;
+		Desc.outputWidth			= Width;
+		Desc.outputHeight			= Height;
+		Desc.colorTextureFormat		= In.pixelFormat;
+		Desc.outputTextureFormat	= In.pixelFormat;
+		// The composite's output is gamma encoded already.
+		Desc.colorProcessingMode	= MTLFXSpatialScalerColorProcessingModePerceptual;
+		B->Scaler = [Desc newSpatialScalerWithDevice:B->Device];
+		if( !B->Scaler )
+			return nullptr;
+		MTLTextureDescriptor* Out = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:In.pixelFormat width:Width height:Height mipmapped:NO];
+		Out.usage		= B->Scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+		Out.storageMode	= MTLStorageModePrivate;
+		B->Upscaled.Texture	= [B->Device newTextureWithDescriptor:Out];
+		B->Upscaled.Format	= Input->Format;
+	}
+	// The scaler encodes passes of its own.
+	if( B->Encoder )
+	{
+		[B->Encoder endEncoding];
+		B->Encoder = nil;
+	}
+	B->Scaler.colorTexture			= In;
+	B->Scaler.outputTexture			= B->Upscaled.Texture;
+	B->Scaler.inputContentWidth		= In.width;
+	B->Scaler.inputContentHeight	= In.height;
+	[B->Scaler encodeToCommandBuffer:B->Commands];
+	return &B->Upscaled;
 }

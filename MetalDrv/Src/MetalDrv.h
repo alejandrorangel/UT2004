@@ -9,7 +9,9 @@
 //   MetalResource.cpp         OpenGLResource.cpp         textures and buffers
 //   MetalBackend.mm           (the GL calls)             everything that touches Metal
 // The world draws into a target of its own, scaled and multisampled like OpenGLDrv's, which the composite
-// of GLSLPostProcess.cpp puts into the drawable. The HUD and menus draw into the drawable after it.
+// of GLSLPostProcess.cpp puts into the drawable. The post processing's GLSL works out positions as if rows
+// ran bottom up like GL's, so the world, the overlay and the passes between them are stored that way:
+// drawn flipped, while Metal stores the drawable and render targets top down. The HUD and menus draw into the drawable after it.
 // Labels the level draws over itself go to an overlay that is laid over the post processed world, and
 // the fake light shafts wait until the level is done, as in OpenGLDrv.
 
@@ -264,8 +266,9 @@ public:
 	// FGLSLMaterialHost interface.
 	virtual FMetalTextureResource* CacheTexture(FBaseTexture* Texture);
 
-	// Points draws and clears at the state's target and gives its rect in that target's pixels.
-	void CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverlay = 0);
+	// Points draws and clears at the state's target and gives its rect in that target's pixels. Returns
+	// whether the target is stored bottom up, which flips what is drawn into it.
+	UBOOL CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverlay = 0);
 	void DrawDeferred();
 
 private:
@@ -277,10 +280,11 @@ private:
 // A post processing program and what its translation named, see GLSLPostProcess.cpp.
 struct FMetalPostProgram
 {
-	FMetalProgram*	Program;
-	TArray<BYTE>	Uniforms;
+	FMetalProgram*	Program;	// Writes bottom up, for the textures between the passes.
+	FMetalProgram*	Direct;		// Writes top down, for the passes that end in the drawable. NULL for the others.
+	TArray<BYTE>	Uniforms;	// The same layout in both.
 
-	FMetalPostProgram() : Program(NULL) {}
+	FMetalPostProgram() : Program(NULL), Direct(NULL) {}
 	// Copies Size bytes into the uniform called Name, when the program has one.
 	void Set(const ANSICHAR* Name,const void* Data,INT Size);
 	void Set(const ANSICHAR* Name,FLOAT Value) { Set(Name,&Value,sizeof(Value)); }
@@ -337,7 +341,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 			GlobalIllumination,
 			VolumetricFog,
 			DepthOfField,
-			HeatHaze;
+			HeatHaze,
+			Upscaling;			// MetalFX scales a world smaller than the drawable, otherwise it is stretched.
 	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
 	FLOAT	DefaultTexMipBias;
@@ -347,7 +352,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	FMetalBackend*			Backend;
 	UViewport*				LockedViewport;
 	UBOOL					FrameBegun,
-							SupportsBC;
+							SupportsBC,
+							SupportsUpscaling;
 	INT						DrawableWidth,
 							DrawableHeight;
 	DWORD					FrameCount;
@@ -366,7 +372,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 										Resolve,
 										Volumetric,
 										DepthOfFieldPass,
-										OverlayPass;
+										OverlayPass,
+										CopyPass;
 	FMetalPostTarget					OcclusionTarget,
 										OcclusionHistory[2],	// Occlusion averaged over frames, alternating.
 										IndirectTarget,			// Light bounced off nearby surfaces at half the world size.
@@ -374,7 +381,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 										ScatteringTarget,		// Light scattered by the fog at half the world size.
 										ScatterHistory[2],
 										FocusTarget,			// The lit world with its signed circle of confusion in alpha.
-										OverlayTarget;			// Labels drawn within the world, laid over it after the post processing.
+										OverlayTarget,			// Labels drawn within the world, laid over it after the post processing.
+										ScaledTarget;			// The post processed world at its own size, for MetalFX.
 	FGLSLFog							Fog;
 	FMetalTexture						*ShadowAtlas,			// Distance maps of static lights, as fractions of their radius.
 										*SunShadow;				// Where the sun's shadow begins along its axis, world anchored and wrapping.
@@ -411,7 +419,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment);
 	// Without Wait an unfinished program returns 0 and its draws are skipped.
 	UBOOL ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait);
-	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment);
+	// With Direct the program also gets the variant that draws into the drawable.
+	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment,UBOOL Direct = 0);
 	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra);
 	void DestroyWorld();
 	// Puts the world into the drawable through the passes the settings and the view allow, see GLSLPostProcess.cpp.

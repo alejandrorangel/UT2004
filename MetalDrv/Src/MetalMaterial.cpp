@@ -27,7 +27,7 @@ static TArray<ANSICHAR> ToAnsi(const FString& Source)
 }
 
 // Bumped whenever MetalShader writes different MSL for the same GLSL, so older cache files are not read.
-#define METAL_TRANSLATION_VERSION "MetalShader 4"
+#define METAL_TRANSLATION_VERSION "MetalShader 5"
 
 static QWORD HashText(QWORD Hash,const ANSICHAR* Text)
 {
@@ -67,12 +67,16 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 	unguard;
 }
 
-void UMetalRenderDevice::StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment)
+void UMetalRenderDevice::StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment,UBOOL Direct)
 {
-	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),GLSLFullscreenVertexShader),Fragment);
-	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
-	// The GLSL samples the world bottom up as GL stores it, Metal stores it top down.
-	Program.Program = MetalStartProgram(Backend,GLSLFullscreenVertexShader,Fragment,NULL,0,1,true,File.Len() ? appToAnsi(*File) : NULL);
+	for( INT Flip=1; Flip>=(Direct ? 0 : 1); Flip-- )
+	{
+		QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),GLSLFullscreenVertexShader),Fragment);
+		Hash = (Hash ^ (Flip ? 'F' : 'D')) * 0x100000001B3ull;
+		FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
+		// Metal stores what it draws top down, flipping the output keeps the textures between passes bottom up like GL's.
+		(Flip ? Program.Program : Program.Direct) = MetalStartProgram(Backend,GLSLFullscreenVertexShader,Fragment,NULL,0,1,Flip != 0,File.Len() ? appToAnsi(*File) : NULL);
+	}
 }
 
 void FMetalPostProgram::Set(const ANSICHAR* Name,const void* Data,INT Size)
