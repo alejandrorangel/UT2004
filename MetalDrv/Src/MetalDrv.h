@@ -1,17 +1,15 @@
 // A render device on Metal for macOS, beside OpenGLDrv, picked with
 // RenderDevice=MetalDrv.MetalRenderDevice under [Engine.Engine].
 //
-// It follows OpenGLDrv's structure, so each part ports against the one it mirrors:
+// The materials come from GLSLMaterial like OpenGLDrv's, and MetalShader translates their programs to MSL.
+// The rest follows OpenGLDrv, so each part ports against the one it mirrors:
 //   MetalRenderDevice.cpp     OpenGLRenderDevice.cpp     lifetime, frames, resource cache, caps
 //   MetalRenderInterface.cpp  OpenGLRenderInterface.cpp  the FRenderInterface state and draws
+//   MetalMaterial.cpp         OpenGLMaterial.cpp         the program cache
+//   MetalResource.cpp         OpenGLResource.cpp         textures and buffers
 //   MetalBackend.mm           (the GL calls)             everything that touches Metal
-// Still to come, in this order: vertex and index buffers with a per-frame ring like FOpenGLDynamicBuffer,
-// textures (BC formats are native, so no squish fallback), the material programs, the world and scene
-// render targets, then OpenGLPostProcess.cpp and OpenGLFog.cpp.
-//
-// The materials keep FOpenGLCompiler's walk and program key. Its GLSL becomes MSL either through
-// glslang and SPIRV-Cross at program build time, the route MoltenVK takes, or by emitting MSL
-// directly from the same fragments. The first gets every material at once, the second drops a dependency.
+// Not ported yet: render targets, the world framebuffer and its post processing (OpenGLPostProcess.cpp,
+// OpenGLFog.cpp), deferred light beams, env map probes and screenshots. Everything draws into the drawable.
 
 #ifndef HEADER_METALDRV
 #define HEADER_METALDRV
@@ -22,26 +20,170 @@
 #pragma pack(pop)
 #include "MetalBackend.h"
 
-#include "Engine.h"
+#include "GLSLMaterial.h"
 
 class UMetalRenderDevice;
 
-enum { MTL_MAX_STATE_DEPTH = 128 };
+// The first person weapon is drawn into the front of the depth range, as in OpenGLDrv.
+#define MTL_VIEW_MODEL_DEPTH 0.015625f
 
-class FMetalRenderInterface : public FRenderInterface
+enum
+{
+	MTL_MAX_STREAMS		= 8,
+	MTL_MAX_QUADS		= 5461,
+	MTL_MAX_STATE_DEPTH	= 128,
+};
+
+// The shader inputs in GLSLVertexShader's order, attribute N of MetalShader.h.
+enum EMetalAttribute
+{
+	MA_Position,
+	MA_Normal,
+	MA_Diffuse,
+	MA_Specular,
+	MA_TexCoord0,
+	MA_Instance0 = MA_TexCoord0 + 8,
+	MA_Max = MA_Instance0 + 4
+};
+
+class FMetalResource
+{
+public:
+	UMetalRenderDevice*	RenDev;
+	QWORD				CacheId;
+	INT					CachedRevision;
+
+	FMetalResource(UMetalRenderDevice* InRenDev,QWORD InCacheId);
+	virtual ~FMetalResource();
+};
+
+class FMetalTextureResource : public FMetalResource, public FGLSLTexture
+{
+public:
+	FMetalTexture*	Texture;
+	UBOOL			Cube;
+	INT				Format,		// EMetalPixelFormat.
+					Width,
+					Height,
+					NumMips;
+	TArray<INT>		ChildRevisions;
+
+	FMetalTextureResource(UMetalRenderDevice* InRenDev,QWORD InCacheId);
+	virtual ~FMetalTextureResource();
+
+	void Cache(FBaseTexture* Source);
+	virtual UBOOL IsCubemap() const { return Cube; }
+
+private:
+	void Allocate(UBOOL InCube,INT InFormat,INT InWidth,INT InHeight,INT InNumMips);
+	void Upload(INT Face,INT Level,FTexture* Source,INT SourceMip,ETextureFormat Format,INT MipWidth,INT MipHeight);
+};
+
+class FMetalVertexStream : public FMetalResource
+{
+public:
+	FMetalBuffer*	Buffer;
+	INT				Size;
+
+	FMetalVertexStream(UMetalRenderDevice* InRenDev,QWORD InCacheId);
+	virtual ~FMetalVertexStream();
+	void Cache(FVertexStream* Source);
+};
+
+class FMetalIndexBuffer : public FMetalResource
+{
+public:
+	FMetalBuffer*	Buffer;
+	INT				Size;
+
+	FMetalIndexBuffer(UMetalRenderDevice* InRenDev,QWORD InCacheId);
+	virtual ~FMetalIndexBuffer();
+	void Cache(FIndexBuffer* Source);
+};
+
+// The loose uniforms a program has, as offsets into its uniform buffer, INDEX_NONE where it has none.
+enum EMetalUniform
+{
+	MU_LocalToWorld,
+	MU_NormalToWorld,
+	MU_WorldToLightmap,
+	MU_InstanceRange,
+	MU_Wind,
+	MU_AlphaRef,
+	MU_Probe,
+	MU_Matrix0,
+	MU_Constant0 = MU_Matrix0 + GLSL_MAX_MATRICES,
+	MU_Max = MU_Constant0 + GLSL_MAX_CONSTANTS
+};
+
+struct FMetalProgramEntry
+{
+	TArray<BYTE>		Key;
+	FMetalProgramEntry*	NextSameHash;
+	FMetalProgram*		Program;		// NULL when it failed to build, its draws are skipped.
+	INT					UniformSize,
+						Uniforms[MU_Max];
+};
+
+struct FMetalMaterialState : public FGLSLMaterialState
+{
+	FMetalProgramEntry*	Program;
+
+	void Reset();
+};
+
+struct FMetalStreamState
+{
+	FMetalBuffer*		Buffer;
+	INT					Offset,
+						Stride,
+						NumComponents;
+	FVertexComponent	Components[MAX_VERTEX_COMPONENTS];
+};
+
+class FMetalRenderInterface : public FRenderInterface, public FGLSLMaterialHost
 {
 public:
 	struct FSavedState
 	{
-		INT		ViewportX,
-				ViewportY,
-				ViewportWidth,
-				ViewportHeight;
-		INT		ZBias;
-		ECullMode	CullMode;
-		FMatrix	LocalToWorld,
-				WorldToCamera,
-				CameraToScreen;
+		INT					ViewportX,
+							ViewportY,
+							ViewportWidth,
+							ViewportHeight;
+		INT					ZBias;
+		FMatrix				LocalToWorld,
+							WorldToCamera,
+							CameraToScreen;
+
+		FMetalStreamState	Streams[MTL_MAX_STREAMS];
+		INT					NumStreams;
+		FMetalStreamState	Instances;
+		UBOOL				Instanced;
+		FMatrix				WorldToLightmap;
+		FPlane				InstanceRange,
+							InstanceWind;
+		FMetalBuffer*		IndexBuffer;
+		INT					IndexOffset,		// Bytes into IndexBuffer where index 0 is.
+							IndexSize,
+							IndexBufferBase;
+
+		ECullMode			CullMode;
+		UBOOL				UseDynamicLighting,
+							UseStaticLighting,
+							LightingModulate2X,
+							LightingOnly;
+		FMetalTextureResource*	Lightmap;
+		FSphere				LitSphere;
+		FColor				AmbientLightColor;
+		FGLSLLight			Lights[GLSL_MAX_LIGHTS];
+		UBOOL				LightEnabled[GLSL_MAX_LIGHTS];
+
+		UBOOL				FogEnabled;
+		FLOAT				FogStart,
+							FogEnd;
+		FColor				FogColor;
+
+		FMetalMaterialState	Material;
 	};
 
 	UMetalRenderDevice*	RenDev;
@@ -50,8 +192,14 @@ public:
 	FSavedState*		CurrentState;
 	INT					SavedStateIndex;
 	EPrecacheMode		PrecacheMode;
-	// Room for LockDynBuffer until the dynamic ring exists.
-	TArray<BYTE>		DynamicScratch;
+	UBOOL				InWorld,
+						ViewModel;		// Only the first person weapon is left of the world.
+	FVector				FogUp;
+
+	TArray<BYTE>		DynamicVertices;
+	INT					DynamicStride,
+						DynamicSize;
+	DWORD				DynamicComponents;
 
 	FMetalRenderInterface(UMetalRenderDevice* InRenDev);
 
@@ -64,30 +212,43 @@ public:
 	virtual UBOOL SetRenderTarget(FRenderTarget* RenderTarget);
 	virtual void SetViewport(INT X,INT Y,INT Width,INT Height);
 	virtual void Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLOAT Depth,UBOOL UseStencil,DWORD Stencil);
+	virtual void BeginWorld();
+	virtual void BeginViewModel(const FMatrix& WorldToCamera,const FMatrix& CameraToScreen);
+	void EndWorld();
 	virtual void PushHit(const BYTE* Data,INT Count) {}
 	virtual void PopHit(INT Count,UBOOL Force) {}
 	virtual void SetCullMode(ECullMode CullMode);
-	virtual void SetAmbientLight(FColor Color) {}
-	virtual void EnableLighting(UBOOL UseDynamic,UBOOL UseStatic,UBOOL Modulate2X,FBaseTexture* Lightmap,UBOOL LightingOnly,FSphere LitSphere) {}
-	virtual void SetLight(INT LightIndex,FDynamicLight* Light,FLOAT Scale) {}
+	virtual void SetAmbientLight(FColor Color);
+	virtual void EnableLighting(UBOOL UseDynamic,UBOOL UseStatic,UBOOL Modulate2X,FBaseTexture* Lightmap,UBOOL LightingOnly,FSphere LitSphere);
+	virtual void SetLight(INT LightIndex,FDynamicLight* Light,FLOAT Scale);
 	virtual void SetNPatchTesselation(FLOAT Tesselation) {}
-	virtual void SetDistanceFog(UBOOL Enable,FLOAT FogStart,FLOAT FogEnd,FColor Color) {}
-	virtual void SetGlobalColor(FColor Color) {}
+	virtual void SetDistanceFog(UBOOL Enable,FLOAT FogStart,FLOAT FogEnd,FColor Color);
+	virtual void SetGlobalColor(FColor Color);
 	virtual void SetTransform(ETransformType Type,const FMatrix& Matrix);
 	virtual void SetMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial,INT* NumPasses);
 	// Retail renders without stencil, see OpenGLDrv.
 	virtual void SetStencilOp(ECompareFunction Test,DWORD Ref,DWORD Mask,EStencilOp FailOp,EStencilOp ZFailOp,EStencilOp PassOp,DWORD WriteMask) {}
 	virtual void SetPrecacheMode(EPrecacheMode InPrecacheMode) { PrecacheMode = InPrecacheMode; }
 	virtual void SetZBias(INT ZBias);
-	virtual INT SetVertexStreams(EVertexShader Shader,FVertexStream** Streams,INT NumStreams) { return 0; }
-	virtual INT SetDynamicStream(EVertexShader Shader,FVertexStream* Stream) { return 0; }
-	virtual INT SetIndexBuffer(FIndexBuffer* IndexBuffer,INT BaseVertexIndex) { return 0; }
-	virtual INT SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer,INT BaseVertexIndex) { return 0; }
-	virtual void DrawPrimitive(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT MinIndex,INT MaxIndex) {}
+	virtual INT SetVertexStreams(EVertexShader Shader,FVertexStream** Streams,INT NumStreams);
+	virtual INT SetDynamicStream(EVertexShader Shader,FVertexStream* Stream);
+	virtual INT SetIndexBuffer(FIndexBuffer* IndexBuffer,INT BaseVertexIndex);
+	virtual INT SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer,INT BaseVertexIndex);
+	virtual void DrawPrimitive(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT MinIndex,INT MaxIndex);
+	virtual UBOOL SetInstanceStream(FVertexStream* Instances,const FMatrix* WorldToLightmap,const FPlane* Range,const FPlane* Wind);
+	virtual void DrawInstanced(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT NumInstances);
 	virtual int LockDynBuffer(BYTE** OutBuffer,int NumVerts,int Stride,DWORD ComponentFlags);
-	virtual int UnlockDynBuffer() { return 0; }
-	virtual void DrawDynQuads(INT NumPrimitives) {}
-	virtual void DrawQuads(INT FirstVertex,INT NumPrimitives) {}
+	virtual int UnlockDynBuffer();
+	virtual void DrawDynQuads(INT NumPrimitives);
+	virtual void DrawQuads(INT FirstVertex,INT NumPrimitives);
+
+	// FGLSLMaterialHost interface.
+	virtual FMetalTextureResource* CacheTexture(FBaseTexture* Texture);
+
+private:
+	void Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT NumInstances);
+	INT UseDynamicVertices(FMetalBuffer* Buffer,INT Offset,INT Stride,const FVertexComponent* Components,INT NumComponents);
+	UBOOL CompileMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial);
 };
 
 class UMetalRenderDevice : public URenderDevice
@@ -95,7 +256,8 @@ class UMetalRenderDevice : public URenderDevice
 	DECLARE_CLASS(UMetalRenderDevice,URenderDevice,CLASS_Config,MetalDrv)
 
 	UBOOL	UseVSync,
-			ReduceMouseLag;
+			ReduceMouseLag,
+			HeatHaze;
 	// Retail render devices have this setting and server packages read it.
 	FLOAT	DefaultTexMipBias;
 
@@ -103,8 +265,17 @@ class UMetalRenderDevice : public URenderDevice
 	FMetalRenderInterface	RenderInterface;
 	FMetalBackend*			Backend;
 	UViewport*				LockedViewport;
-	UBOOL					FrameBegun;
+	UBOOL					FrameBegun,
+							SupportsBC;
+	INT						DrawableWidth,
+							DrawableHeight;
+	DWORD					FrameCount;
 	FString					GpuName;
+
+	TMap<QWORD,FMetalResource*>			Resources;
+	TMap<DWORD,FMetalProgramEntry*>		Programs;	// By key hash, chained through NextSameHash.
+	TMap<FName,BYTE>					HeatKinds;
+	FMetalBuffer*						QuadIndices;
 
 	UMetalRenderDevice();
 	void StaticConstructor();
@@ -114,8 +285,8 @@ class UMetalRenderDevice : public URenderDevice
 	virtual UBOOL SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Fullscreen,INT ColorBytes=0,UBOOL bSaveSize=true);
 	virtual void Exit(UViewport* Viewport);
 	virtual void Flush(UViewport* Viewport);
-	virtual void FlushResource(QWORD CacheId) {}
-	virtual UBOOL ResourceCached(QWORD CacheId) { return 0; }
+	virtual void FlushResource(QWORD CacheId);
+	virtual UBOOL ResourceCached(QWORD CacheId);
 	virtual UBOOL Exec(const TCHAR* Cmd,FOutputDevice& Ar);
 	virtual FRenderInterface* Lock(UViewport* Viewport,BYTE* HitData,INT* HitSize);
 	virtual void Unlock(FRenderInterface* RI);
@@ -123,6 +294,10 @@ class UMetalRenderDevice : public URenderDevice
 	virtual void ReadPixels(UViewport* Viewport,FColor* Pixels,UBOOL Flipped);
 	virtual void SetEmulationMode(EHardwareEmulationMode Mode) {}
 	virtual FRenderCaps* GetRenderCaps();
+
+	FMetalResource* GetCachedResource(QWORD CacheId);
+	// Builds the program of a material whose key was new.
+	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment);
 };
 
 #define AUTO_INITIALIZE_REGISTRANTS_METALDRV UMetalRenderDevice::StaticClass();

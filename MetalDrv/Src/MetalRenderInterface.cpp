@@ -1,5 +1,6 @@
-// The FRenderInterface of MetalDrv. Only the state stack, viewports and clears work so far, the
-// draws are dropped until the buffers, textures and programs exist. See MetalDrv.h.
+// The FRenderInterface of MetalDrv, as OpenGLRenderInterface.cpp, but every draw is described in full
+// for MetalBackend instead of changing GL state. Dynamic vertices and indices live in the frame's
+// transient memory, so their offsets travel with the stream and the first vertex the engine gets back is 0.
 
 #include "MetalDrv.h"
 
@@ -9,8 +10,15 @@ FMetalRenderInterface::FMetalRenderInterface(UMetalRenderDevice* InRenDev)
 ,	CurrentState(&SavedStates[0])
 ,	SavedStateIndex(0)
 ,	PrecacheMode(PRECACHE_All)
+,	InWorld(0)
+,	ViewModel(0)
+,	FogUp(0,0,1)
+,	DynamicStride(0)
+,	DynamicSize(0)
+,	DynamicComponents(0)
 {
 	appMemzero(SavedStates,sizeof(SavedStates));
+	SavedStates[0].Material.Reset();
 }
 
 void FMetalRenderInterface::Locked(UViewport* InViewport)
@@ -22,11 +30,13 @@ void FMetalRenderInterface::Locked(UViewport* InViewport)
 	CurrentState->ViewportY			= 0;
 	CurrentState->ViewportWidth		= Viewport->SizeX;
 	CurrentState->ViewportHeight	= Viewport->SizeY;
+	InWorld = ViewModel = 0;
 	PushState();
 }
 
 void FMetalRenderInterface::Unlocked()
 {
+	EndWorld();
 	PopState();
 	check(SavedStateIndex == 0);
 }
@@ -43,15 +53,21 @@ void FMetalRenderInterface::PopState()
 	if( SavedStateIndex == 0 )
 		appErrorf(TEXT("PopState stack underflow"));
 	CurrentState = &SavedStates[--SavedStateIndex];
-	// TODO: the state applies at the next draw once there are draws, like OpenGLDrv's Commit.
-	if( RenDev->FrameBegun )
-		MetalSetViewport(RenDev->Backend,CurrentState->ViewportX,CurrentState->ViewportY,CurrentState->ViewportWidth,CurrentState->ViewportHeight);
+}
+
+FMetalTextureResource* FMetalRenderInterface::CacheTexture(FBaseTexture* Texture)
+{
+	FMetalTextureResource* Result = (FMetalTextureResource*)RenDev->GetCachedResource(Texture->GetCacheId());
+	if( !Result )
+		Result = new FMetalTextureResource(RenDev,Texture->GetCacheId());
+	if( Result->CachedRevision != Texture->GetRevision() )
+		Result->Cache(Texture);
+	return Result;
 }
 
 UBOOL FMetalRenderInterface::SetRenderTarget(FRenderTarget* RenderTarget)
 {
-	// TODO: render to texture, for scripted textures and the cubemap captures. Callers skip what they
-	// would draw into it when this fails.
+	// Render to texture comes with the scene textures. Callers skip what they would draw into it.
 	return 0;
 }
 
@@ -61,15 +77,62 @@ void FMetalRenderInterface::SetViewport(INT X,INT Y,INT Width,INT Height)
 	CurrentState->ViewportY			= Y;
 	CurrentState->ViewportWidth		= Width;
 	CurrentState->ViewportHeight	= Height;
-	if( RenDev->FrameBegun )
-		MetalSetViewport(RenDev->Backend,X,Y,Width,Height);
+}
+
+// The viewport in drawable pixels, which are more than the viewport's on a Retina display.
+static void DrawableRect(UMetalRenderDevice* RenDev,UViewport* Viewport,FMetalRenderInterface::FSavedState* S,INT* Rect)
+{
+	INT	SW = Max(Viewport->SizeX,1), SH = Max(Viewport->SizeY,1),
+		DW = RenDev->DrawableWidth, DH = RenDev->DrawableHeight,
+		X0 = S->ViewportX * DW / SW,
+		Y0 = S->ViewportY * DH / SH,
+		X1 = ((S->ViewportX + S->ViewportWidth) * DW + SW - 1) / SW,
+		Y1 = ((S->ViewportY + S->ViewportHeight) * DH + SH - 1) / SH;
+	Rect[0] = X0;
+	Rect[1] = Y0;
+	Rect[2] = X1 - X0;
+	Rect[3] = Y1 - Y0;
 }
 
 void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLOAT Depth,UBOOL UseStencil,DWORD Stencil)
 {
-	if( !RenDev->FrameBegun )
+	// The HUD clears depth for the weapon, its depth range already keeps it in front.
+	if( ViewModel )
+	{
+		if( !UseColor )
+			return;
+		EndWorld();
+	}
+	if( !RenDev->FrameBegun || (!UseColor && !UseDepth) )
 		return;
-	MetalClear(RenDev->Backend,UseColor != 0,Color.R / 255.f,Color.G / 255.f,Color.B / 255.f,Color.A / 255.f,UseDepth != 0,Depth);
+	INT Rect[4];
+	DrawableRect(RenDev,Viewport,CurrentState,Rect);
+	MetalClear(RenDev->Backend,UseColor != 0,Color.R / 255.f,Color.G / 255.f,Color.B / 255.f,Color.A / 255.f,UseDepth != 0,Depth,Rect);
+}
+
+void FMetalRenderInterface::BeginWorld()
+{
+	InWorld = 1;
+	ViewModel = 0;
+}
+
+void FMetalRenderInterface::BeginViewModel(const FMatrix& WorldToCamera,const FMatrix& CameraToScreen)
+{
+	if( InWorld )
+		ViewModel = 1;
+}
+
+// The HUD and menus draw over the world with their own depth.
+void FMetalRenderInterface::EndWorld()
+{
+	if( !InWorld )
+		return;
+	InWorld = ViewModel = 0;
+	if( RenDev->FrameBegun )
+	{
+		INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
+		MetalClear(RenDev->Backend,0,0,0,0,0,1,1.f,Full);
+	}
 }
 
 void FMetalRenderInterface::SetCullMode(ECullMode CullMode)
@@ -77,22 +140,53 @@ void FMetalRenderInterface::SetCullMode(ECullMode CullMode)
 	CurrentState->CullMode = CullMode;
 }
 
-void FMetalRenderInterface::SetTransform(ETransformType Type,const FMatrix& Matrix)
+void FMetalRenderInterface::SetAmbientLight(FColor Color)
 {
-	switch( Type )
-	{
-	case TT_LocalToWorld:	CurrentState->LocalToWorld		= Matrix; break;
-	case TT_WorldToCamera:	CurrentState->WorldToCamera		= Matrix; break;
-	case TT_CameraToScreen:	CurrentState->CameraToScreen	= Matrix; break;
-	default: break;
-	}
+	CurrentState->AmbientLightColor = Color;
 }
 
-void FMetalRenderInterface::SetMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial,INT* NumPasses)
+void FMetalRenderInterface::EnableLighting(UBOOL UseDynamic,UBOOL UseStatic,UBOOL Modulate2X,FBaseTexture* Lightmap,UBOOL LightingOnly,FSphere LitSphere)
 {
-	// TODO: FOpenGLCompiler's walk, see MetalDrv.h. One pass, like OpenGLDrv.
-	if( NumPasses )
-		*NumPasses = 1;
+	CurrentState->UseDynamicLighting	= UseDynamic;
+	CurrentState->UseStaticLighting		= UseStatic;
+	CurrentState->LightingModulate2X	= Modulate2X;
+	CurrentState->Lightmap				= Lightmap ? CacheTexture(Lightmap) : NULL;
+	CurrentState->LightingOnly			= LightingOnly;
+	CurrentState->LitSphere				= LitSphere;
+}
+
+void FMetalRenderInterface::SetLight(INT LightIndex,FDynamicLight* Light,FLOAT Scale)
+{
+	if( LightIndex >= GLSL_MAX_LIGHTS )
+		return;
+	CurrentState->LightEnabled[LightIndex] = Light != NULL;
+	if( Light )
+		CurrentState->Lights[LightIndex] = GLSLLight(Light,Scale,CurrentState->LitSphere);
+}
+
+void FMetalRenderInterface::SetDistanceFog(UBOOL Enable,FLOAT FogStart,FLOAT FogEnd,FColor Color)
+{
+	CurrentState->FogEnabled	= Enable;
+	CurrentState->FogStart		= Min(FogStart,FogEnd - 1.f);
+	CurrentState->FogEnd		= FogEnd;
+	CurrentState->FogColor		= Color;
+}
+
+void FMetalRenderInterface::SetGlobalColor(FColor Color)
+{
+	FMetalMaterialState& Material = CurrentState->Material;
+	if( Material.GlobalColorConstant != INDEX_NONE )
+		Material.Constants[Material.GlobalColorConstant] = Color.Plane();
+}
+
+void FMetalRenderInterface::SetTransform(ETransformType Type,const FMatrix& Matrix)
+{
+	if( Type == TT_LocalToWorld )
+		CurrentState->LocalToWorld = Matrix;
+	else if( Type == TT_WorldToCamera )
+		CurrentState->WorldToCamera = Matrix;
+	else if( Type == TT_CameraToScreen )
+		CurrentState->CameraToScreen = Matrix;
 }
 
 void FMetalRenderInterface::SetZBias(INT ZBias)
@@ -100,11 +194,389 @@ void FMetalRenderInterface::SetZBias(INT ZBias)
 	CurrentState->ZBias = ZBias;
 }
 
+static INT CacheStream(UMetalRenderDevice* RenDev,FVertexStream* Source,FMetalStreamState& Out)
+{
+	INT Size = 0;
+	FMetalVertexStream* Stream = (FMetalVertexStream*)RenDev->GetCachedResource(Source->GetCacheId());
+	if( !Stream )
+		Stream = new FMetalVertexStream(RenDev,Source->GetCacheId());
+	if( Stream->CachedRevision != Source->GetRevision() || !Stream->Buffer )
+	{
+		Size = Source->GetSize();
+		Stream->Cache(Source);
+	}
+	Out.Buffer			= Stream->Buffer;
+	Out.Offset			= 0;
+	Out.Stride			= Source->GetStride();
+	Out.NumComponents	= Source->GetComponents(Out.Components);
+	return Size;
+}
+
+INT FMetalRenderInterface::SetVertexStreams(EVertexShader Shader,FVertexStream** Streams,INT NumStreams)
+{
+	INT Size = 0;
+	NumStreams = Min<INT>(NumStreams,MTL_MAX_STREAMS);
+	for( INT i=0; i<NumStreams; i++ )
+		Size += CacheStream(RenDev,Streams[i],CurrentState->Streams[i]);
+	CurrentState->NumStreams = NumStreams;
+	return Size;
+}
+
+UBOOL FMetalRenderInterface::SetInstanceStream(FVertexStream* Instances,const FMatrix* WorldToLightmap,const FPlane* Range,const FPlane* Wind)
+{
+	CurrentState->InstanceRange = Range ? *Range : FPlane(0.f,1e30f,1.f,1.f);
+	CurrentState->InstanceWind = Wind ? *Wind : FPlane(0.f,0.f,0.f,0.f);
+	CurrentState->Instanced = Instances != NULL;
+	if( Instances )
+		CacheStream(RenDev,Instances,CurrentState->Instances);
+	if( WorldToLightmap )
+		CurrentState->WorldToLightmap = *WorldToLightmap;
+	else
+		appMemzero(&CurrentState->WorldToLightmap,sizeof(FMatrix));
+	return 1;
+}
+
+INT FMetalRenderInterface::UseDynamicVertices(FMetalBuffer* Buffer,INT Offset,INT Stride,const FVertexComponent* Components,INT NumComponents)
+{
+	FMetalStreamState& Out = CurrentState->Streams[0];
+	Out.Buffer			= Buffer;
+	Out.Offset			= Offset;
+	Out.Stride			= Stride;
+	Out.NumComponents	= NumComponents;
+	appMemcpy(Out.Components,Components,NumComponents * sizeof(FVertexComponent));
+	CurrentState->NumStreams = 1;
+	return 0;
+}
+
+INT FMetalRenderInterface::SetDynamicStream(EVertexShader Shader,FVertexStream* Stream)
+{
+	FVertexComponent Components[MAX_VERTEX_COMPONENTS];
+	INT NumComponents = Stream->GetComponents(Components), Offset;
+	FMetalBuffer* Buffer;
+	if( void* Dest = MetalTransient(RenDev->Backend,Max(Stream->GetSize(),4),16,&Buffer,&Offset) )
+		if( Stream->GetSize() > 0 )
+			Stream->GetStreamData(Dest);
+	return UseDynamicVertices(Buffer,Offset,Stream->GetStride(),Components,NumComponents);
+}
+
+INT FMetalRenderInterface::SetIndexBuffer(FIndexBuffer* IndexBuffer,INT BaseVertexIndex)
+{
+	if( !IndexBuffer )
+	{
+		CurrentState->IndexBuffer		= NULL;
+		CurrentState->IndexBufferBase	= 0;
+		return 0;
+	}
+	INT Size = 0;
+	FMetalIndexBuffer* Buffer = (FMetalIndexBuffer*)RenDev->GetCachedResource(IndexBuffer->GetCacheId());
+	if( !Buffer )
+		Buffer = new FMetalIndexBuffer(RenDev,IndexBuffer->GetCacheId());
+	if( Buffer->CachedRevision != IndexBuffer->GetRevision() || !Buffer->Buffer )
+	{
+		Size = IndexBuffer->GetSize();
+		Buffer->Cache(IndexBuffer);
+	}
+	CurrentState->IndexBuffer		= Buffer->Buffer;
+	CurrentState->IndexOffset		= 0;
+	CurrentState->IndexSize			= IndexBuffer->GetIndexSize();
+	CurrentState->IndexBufferBase	= BaseVertexIndex;
+	return Size;
+}
+
+INT FMetalRenderInterface::SetDynamicIndexBuffer(FIndexBuffer* IndexBuffer,INT BaseVertexIndex)
+{
+	INT Offset;
+	FMetalBuffer* Buffer;
+	if( void* Dest = MetalTransient(RenDev->Backend,Max(IndexBuffer->GetSize(),4),4,&Buffer,&Offset) )
+		if( IndexBuffer->GetSize() > 0 )
+			IndexBuffer->GetContents(Dest);
+	CurrentState->IndexBuffer		= Buffer;
+	CurrentState->IndexOffset		= Offset;
+	CurrentState->IndexSize			= IndexBuffer->GetIndexSize();
+	CurrentState->IndexBufferBase	= BaseVertexIndex;
+	return 0;
+}
+
 int FMetalRenderInterface::LockDynBuffer(BYTE** OutBuffer,int NumVerts,int Stride,DWORD ComponentFlags)
 {
-	// Callers write into the buffer before they draw, so it must be real memory even while draws are dropped.
-	if( DynamicScratch.Num() < NumVerts * Stride )
-		DynamicScratch.Add(NumVerts * Stride - DynamicScratch.Num());
-	*OutBuffer = &DynamicScratch(0);
-	return 0;
+	if( NumVerts <= 0 )
+	{
+		*OutBuffer = NULL;
+		return 0;
+	}
+	NumVerts = Min(NumVerts,MTL_MAX_QUADS * 4 - 1);
+	if( DynamicVertices.Num() < NumVerts * Stride )
+		DynamicVertices.Add(NumVerts * Stride - DynamicVertices.Num());
+	DynamicStride		= Stride;
+	DynamicSize			= NumVerts * Stride;
+	DynamicComponents	= ComponentFlags;
+	*OutBuffer = &DynamicVertices(0);
+	return NumVerts;
+}
+
+int FMetalRenderInterface::UnlockDynBuffer()
+{
+	FVertexComponent	Components[MAX_VERTEX_COMPONENTS];
+	INT					NumComponents = 0;
+	if( DynamicComponents & VF_Position )	Components[NumComponents++] = FVertexComponent(CT_Float3,FVF_Position);
+	if( DynamicComponents & VF_Normal )		Components[NumComponents++] = FVertexComponent(CT_Float3,FVF_Normal);
+	if( DynamicComponents & VF_Diffuse )	Components[NumComponents++] = FVertexComponent(CT_Color,FVF_Diffuse);
+	if( DynamicComponents & VF_Specular )	Components[NumComponents++] = FVertexComponent(CT_Color,FVF_Specular);
+	if( DynamicComponents & VF_Tex1 )		Components[NumComponents++] = FVertexComponent(CT_Float2,FVF_TexCoord0);
+	if( DynamicComponents & VF_Tex2 )		Components[NumComponents++] = FVertexComponent(CT_Float2,FVF_TexCoord1);
+	INT Offset;
+	FMetalBuffer* Buffer;
+	if( void* Dest = MetalTransient(RenDev->Backend,Max(DynamicSize,4),16,&Buffer,&Offset) )
+		if( DynamicSize > 0 )
+			appMemcpy(Dest,&DynamicVertices(0),DynamicSize);
+	return UseDynamicVertices(Buffer,Offset,DynamicStride,Components,NumComponents);
+}
+
+void FMetalRenderInterface::DrawDynQuads(INT NumPrimitives)
+{
+	DrawQuads(UnlockDynBuffer(),NumPrimitives);
+}
+
+void FMetalRenderInterface::DrawQuads(INT FirstVertex,INT NumPrimitives)
+{
+	if( !NumPrimitives )
+		return;
+	if( !RenDev->QuadIndices )
+	{
+		RenDev->QuadIndices = MetalCreateBuffer(RenDev->Backend,MTL_MAX_QUADS * 6 * sizeof(_WORD));
+		_WORD* Indices = (_WORD*)MetalBufferContents(RenDev->QuadIndices);
+		for( INT i=0; i<MTL_MAX_QUADS; i++ )
+		{
+			_WORD* Quad = &Indices[i * 6];
+			Quad[0] = i * 4; Quad[1] = i * 4 + 1; Quad[2] = i * 4 + 2;
+			Quad[3] = i * 4; Quad[4] = i * 4 + 2; Quad[5] = i * 4 + 3;
+		}
+	}
+	CurrentState->IndexBuffer		= RenDev->QuadIndices;
+	CurrentState->IndexOffset		= 0;
+	CurrentState->IndexSize			= sizeof(_WORD);
+	CurrentState->IndexBufferBase	= FirstVertex;
+	DrawPrimitive(PT_TriangleList,0,Min<INT>(NumPrimitives,MTL_MAX_QUADS) * 2,0,NumPrimitives * 4 - 1);
+}
+
+void FMetalRenderInterface::DrawInstanced(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT NumInstances)
+{
+	if( CurrentState->Instanced && CurrentState->IndexBuffer && NumInstances > 0 )
+		Draw(PrimitiveType,FirstIndex,NumPrimitives,NumInstances);
+}
+
+void FMetalRenderInterface::DrawPrimitive(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT MinIndex,INT MaxIndex)
+{
+	// A program built for instances reads attributes a plain draw does not feed.
+	if( !CurrentState->Instanced )
+		Draw(PrimitiveType,FirstIndex,NumPrimitives,0);
+}
+
+static void PutUniform(TArray<BYTE>& Uniforms,INT Offset,const void* Data,INT Size)
+{
+	if( Offset != INDEX_NONE && Offset + Size <= Uniforms.Num() )
+		appMemcpy(&Uniforms(Offset),Data,Size);
+}
+
+// NumInstances is 0 for a plain draw.
+void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT NumInstances)
+{
+	guard(FMetalRenderInterface::Draw);
+
+	FSavedState*			S = CurrentState;
+	FMetalMaterialState&	M = S->Material;
+	FMetalProgramEntry*		P = M.Program;
+	if( NumPrimitives <= 0 || !RenDev->FrameBegun || !P || !P->Program )
+		return;
+
+	// The first 2D draw after the weapon ends the world.
+	UBOOL Perspective = S->CameraToScreen.M[2][3] == 1.f;
+	if( InWorld && ViewModel && !Perspective )
+		EndWorld();
+
+	static FMetalDraw D;
+	appMemzero(&D,sizeof(D));
+	D.Program = P->Program;
+
+	// Indices, which a fan has to be turned into.
+	UBOOL Indexed = S->IndexBuffer != NULL;
+	switch( PrimitiveType )
+	{
+	case PT_TriangleStrip:	D.Primitive = MP_TriangleStrip;	D.Count = NumPrimitives + 2; break;
+	case PT_PointList:		D.Primitive = MP_Points;		D.Count = NumPrimitives; break;
+	case PT_LineList:		D.Primitive = MP_Lines;			D.Count = NumPrimitives * 2; break;
+	default:				D.Primitive = MP_Triangles;		D.Count = NumPrimitives * 3; break;
+	}
+	if( PrimitiveType == PT_TriangleFan )
+	{
+		INT Offset;
+		DWORD* Out = (DWORD*)MetalTransient(RenDev->Backend,D.Count * sizeof(DWORD),4,&D.Indices,&Offset);
+		const BYTE* In = Indexed ? (const BYTE*)MetalBufferContents(S->IndexBuffer) + S->IndexOffset + FirstIndex * S->IndexSize : NULL;
+		for( INT i=0; i<NumPrimitives; i++ )
+			for( INT Corner=0; Corner<3; Corner++ )
+			{
+				INT At = Corner == 0 ? 0 : i + Corner;
+				*Out++ = !In ? FirstIndex + At : S->IndexSize == 4 ? ((const DWORD*)In)[At] : ((const _WORD*)In)[At];
+			}
+		D.IndexOffset	= Offset;
+		D.IndexSize		= 4;
+		D.BaseVertex	= Indexed ? S->IndexBufferBase : 0;
+	}
+	else if( Indexed )
+	{
+		D.Indices		= S->IndexBuffer;
+		D.IndexOffset	= S->IndexOffset + FirstIndex * S->IndexSize;
+		D.IndexSize		= S->IndexSize;
+		D.BaseVertex	= S->IndexBufferBase;
+	}
+	else
+		D.First = FirstIndex;
+	D.Instances = NumInstances;
+
+	// Streams, attribute by attribute as OpenGLDrv's CommitStreams.
+	for( INT i=0; i<MA_Max; i++ )
+		D.Defaults[i][3] = 1.f;
+	// Without a colour stream D3D lights with its black material emissive, and unlit draws get white.
+	FLOAT White = S->UseDynamicLighting ? 0.f : 1.f;
+	D.Defaults[MA_Diffuse][0] = D.Defaults[MA_Diffuse][1] = D.Defaults[MA_Diffuse][2] = White;
+	for( INT StreamIndex=0; StreamIndex<S->NumStreams + (S->Instanced ? 1 : 0) && D.NumStreams<METAL_MAX_STREAMS; StreamIndex++ )
+	{
+		UBOOL				PerInstance = StreamIndex == S->NumStreams;
+		FMetalStreamState&	Stream = PerInstance ? S->Instances : S->Streams[StreamIndex];
+		if( !Stream.Buffer )
+			continue;
+		INT				Index = D.NumStreams++;
+		FMetalStream&	Out = D.Streams[Index];
+		Out.Buffer		= Stream.Buffer;
+		Out.Offset		= Stream.Offset;
+		Out.Stride		= Stream.Stride;
+		Out.PerInstance	= PerInstance != 0;
+		INT Offset = 0;
+		for( INT i=0; i<Stream.NumComponents; i++ )
+		{
+			FVertexComponent&	Component = Stream.Components[i];
+			INT					Size = Component.Type == CT_Color ? 4 : 4 - Component.Type;
+			INT					Location = Component.Function == FVF_Position ? MA_Position
+									: Component.Function == FVF_Normal ? MA_Normal
+									: Component.Function == FVF_Diffuse ? MA_Diffuse
+									: Component.Function == FVF_Specular ? MA_Specular
+									: Component.Function >= FVF_Instance0 ? MA_Instance0 + (Component.Function - FVF_Instance0)
+									: MA_TexCoord0 + (Component.Function - FVF_TexCoord0);
+			if( Location >= 0 && Location < MA_Max )
+			{
+				D.Attributes[Location].Format	= Component.Type == CT_Color ? MVF_Color : MVF_Float1 + Size - 1;
+				D.Attributes[Location].Stream	= Index;
+				D.Attributes[Location].Offset	= Offset;
+			}
+			Offset += Component.Type == CT_Color ? 4 : Size * sizeof(FLOAT);
+		}
+	}
+
+	// The program's loose uniforms, at the offsets its translation gave them.
+	static TArray<BYTE> Uniforms;
+	if( Uniforms.Num() < P->UniformSize )
+		Uniforms.Add(P->UniformSize - Uniforms.Num());
+	if( P->UniformSize )
+		appMemzero(&Uniforms(0),P->UniformSize);
+	PutUniform(Uniforms,P->Uniforms[MU_LocalToWorld],&S->LocalToWorld.M[0][0],sizeof(FMatrix));
+	if( P->Uniforms[MU_NormalToWorld] != INDEX_NONE )
+	{
+		// Normals take the inverse transpose, so scaled meshes light correctly. A std140 mat3 has padded columns.
+		FMatrix	Inverse = S->LocalToWorld.Inverse();
+		FLOAT	NormalToWorld[3][4];
+		appMemzero(NormalToWorld,sizeof(NormalToWorld));
+		for( INT Column=0; Column<3; Column++ )
+			for( INT Row=0; Row<3; Row++ )
+				NormalToWorld[Column][Row] = Inverse.M[Row][Column];
+		PutUniform(Uniforms,P->Uniforms[MU_NormalToWorld],NormalToWorld,sizeof(NormalToWorld));
+	}
+	if( S->Instanced )
+	{
+		// Wrapped at the period of the shader's waves, which keeps the time precise.
+		FPlane Wind(S->InstanceWind.X,S->InstanceWind.Y,appFmod(S->InstanceWind.Z,1024.f),S->InstanceWind.W);
+		PutUniform(Uniforms,P->Uniforms[MU_WorldToLightmap],&S->WorldToLightmap.M[0][0],sizeof(FMatrix));
+		PutUniform(Uniforms,P->Uniforms[MU_InstanceRange],&S->InstanceRange.X,sizeof(FPlane));
+		PutUniform(Uniforms,P->Uniforms[MU_Wind],&Wind.X,sizeof(FPlane));
+	}
+	PutUniform(Uniforms,P->Uniforms[MU_AlphaRef],&M.AlphaRef,sizeof(FLOAT));
+	if( P->Uniforms[MU_Probe] != INDEX_NONE )
+	{
+		// TODO: OpenGLDrv's FindProbe. Until then the env maps reflect as if from infinitely far.
+		FLOAT Probe[3][4] = { { 0, 0, 0, 0 }, { -1e8f, -1e8f, -1e8f, 0 }, { 1e8f, 1e8f, 1e8f, 0 } };
+		PutUniform(Uniforms,P->Uniforms[MU_Probe],Probe,sizeof(Probe));
+	}
+	for( INT i=0; i<M.NumMatrices; i++ )
+		PutUniform(Uniforms,P->Uniforms[MU_Matrix0 + i],&M.Matrices[i].M[0][0],sizeof(FMatrix));
+	for( INT i=0; i<M.NumConstants; i++ )
+		PutUniform(Uniforms,P->Uniforms[MU_Constant0 + i],&M.Constants[i].X,sizeof(FPlane));
+	D.Uniforms		= P->UniformSize ? &Uniforms(0) : NULL;
+	D.UniformSize	= P->UniformSize;
+
+	// Where the draw goes. Metal keeps render targets top down like D3D, so nothing is flipped.
+	DrawableRect(RenDev,Viewport,S,D.Viewport);
+	D.DepthNear	= 0.f;
+	D.DepthFar	= 1.f;
+	// The weapon gets the front of the depth range, so walls never cut into it.
+	if( InWorld )
+	{
+		D.DepthNear	= ViewModel ? 0.f : MTL_VIEW_MODEL_DEPTH;
+		D.DepthFar	= ViewModel ? MTL_VIEW_MODEL_DEPTH : 1.f;
+	}
+
+	static FGLSLSceneBlock Scene;
+	appMemzero(&Scene,sizeof(Scene));
+	Scene.WorldToCamera		= S->WorldToCamera;
+	Scene.CameraToScreen	= S->CameraToScreen;
+	// D3D pixel centres sit on integer coordinates.
+	Scene.ClipAdjust		= FPlane(1.f,0.f,1.f / Max(D.Viewport[2],1),-1.f / Max(D.Viewport[3],1));
+	Scene.Fog				= FPlane(S->FogStart,S->FogEnd,S->FogEnabled ? 1.f : 0.f,0.f);
+	Scene.FogColor			= S->FogColor.Plane();
+	Scene.Options			= FPlane(S->UseDynamicLighting ? 1.f : 0.f,S->UseStaticLighting ? 1.f : 0.f,S->LightingModulate2X ? 1.f : 0.f,RenDev->FrameCount & 1023);
+	// Particles pass camera space vertices with no view transform, they keep the up of the view before them.
+	if( S->WorldToCamera != FMatrix::Identity )
+		FogUp = S->WorldToCamera.TransformNormal(FVector(0,0,1)).SafeNormal();
+	Scene.FogUp				= FPlane(FogUp,0.f);
+	INT NumLights = 0;
+	for( INT i=0; i<GLSL_MAX_LIGHTS; i++ )
+	{
+		if( !S->LightEnabled[i] )
+			continue;
+		Scene.LightPosition[NumLights]	= S->Lights[i].Position;
+		Scene.LightDirection[NumLights]	= S->Lights[i].Direction;
+		Scene.LightColor[NumLights]		= S->Lights[i].Color;
+		Scene.LightParams[NumLights]	= S->Lights[i].Params;
+		NumLights++;
+	}
+	FPlane Ambient = S->AmbientLightColor.Plane();
+	Scene.Ambient	= FPlane(Ambient.X,Ambient.Y,Ambient.Z,NumLights);
+	D.Scene			= &Scene;
+	D.SceneSize		= sizeof(Scene);
+
+	D.NumTextures = Min<INT>(M.NumTextures,METAL_MAX_TEXTURES);
+	for( INT i=0; i<D.NumTextures; i++ )
+	{
+		// Only CacheTexture fills the slots, with this device's textures.
+		FMetalTextureResource* Texture = static_cast<FMetalTextureResource*>(M.Textures[i]);
+		D.Textures[i]		= Texture ? Texture->Texture : NULL;
+		D.SamplerFlags[i]	= M.SamplerFlags[i] | (Texture && Texture->NumMips > 1 ? GSF_Mipmapped : 0);
+	}
+
+	D.Blend			= !(M.SrcBlend == GB_One && M.DstBlend == GB_Zero);
+	D.SrcBlend		= M.SrcBlend;
+	D.DstBlend		= M.DstBlend;
+	D.DepthTest		= M.ZTest != 0;
+	D.DepthWrite	= M.ZWrite != 0;
+	// D3D culls by on screen winding.
+	D.Cull			= (M.TwoSided || S->CullMode == CM_None) ? MC_None : S->CullMode == CM_CW ? MC_Back : MC_Front;
+	if( S->ZBias )
+	{
+		// D3D9Drv's depth bias, the units are one 24 bit depth step.
+		FLOAT Bias = -5.f * S->ZBias / FAR_CLIPPING_PLANE;
+		D.DepthSlope	= Bias;
+		D.DepthBias		= Bias * 16777216.f;
+	}
+
+	MetalDraw(RenDev->Backend,&D);
+
+	unguard;
 }

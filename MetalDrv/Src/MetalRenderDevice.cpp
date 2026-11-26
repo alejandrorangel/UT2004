@@ -11,6 +11,10 @@ UMetalRenderDevice::UMetalRenderDevice()
 	Backend			= NULL;
 	LockedViewport	= NULL;
 	FrameBegun		= 0;
+	SupportsBC		= 0;
+	DrawableWidth	= DrawableHeight = 1;
+	FrameCount		= 0;
+	QuadIndices		= NULL;
 }
 
 void UMetalRenderDevice::StaticConstructor()
@@ -18,14 +22,17 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("UseVSync"),		RF_Public)UBoolProperty(CPP_PROPERTY(UseVSync),			TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("ReduceMouseLag"),	RF_Public)UBoolProperty(CPP_PROPERTY(ReduceMouseLag),	TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
-	UseVSync = 1;
+	UseVSync = 0;
+	ReduceMouseLag = 1;
+	// The heat haze is a post process, which this device does not have yet.
+	HeatHaze = 0;
 }
 
 UBOOL UMetalRenderDevice::Init()
 {
 	guard(UMetalRenderDevice::Init);
 
-	// The shaders will give the engine D3D conventions, like OpenGLDrv's.
+	// The shaders give the engine D3D conventions, see GLSLVertexShader.
 	GIsOpenGL = 0;
 
 	SupportsCubemaps				= 1;
@@ -61,10 +68,12 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 			debugf(NAME_Warning,TEXT("MetalDrv: No Metal view on the window: %s"),appFromAnsi(SDL_GetError()));
 			return 0;
 		}
-		GpuName = appFromAnsi(Name);
-		debugf(NAME_Init,TEXT("MetalDrv: %s"),*GpuName);
+		GpuName		= appFromAnsi(Name);
+		SupportsBC	= MetalSupportsBC(Backend);
+		debugf(TEXT("MetalDrv: %s, BC textures %i"),*GpuName,SupportsBC);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
+	Viewport->PendingFrame = 0;
 	return 1;
 
 	unguard;
@@ -76,6 +85,9 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 	if( Backend )
 	{
 		Flush(Viewport);
+		if( QuadIndices )
+			MetalReleaseBuffer(QuadIndices);
+		QuadIndices = NULL;
 		MetalDestroy(Backend);
 		Backend = NULL;
 	}
@@ -85,11 +97,52 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 void UMetalRenderDevice::Flush(UViewport* Viewport)
 {
 	guard(UMetalRenderDevice::Flush);
-	// Nothing is cached yet. Once resources are, the GPU must be done with them before they go.
+
 	if( Backend )
 		MetalWaitIdle(Backend);
+
+	TArray<FMetalResource*> All;
+	for( TMap<QWORD,FMetalResource*>::TIterator It(Resources); It; ++It )
+		All.AddItem(It.Value());
+	for( INT i=0; i<All.Num(); i++ )
+		delete All(i);
+
+	for( TMap<DWORD,FMetalProgramEntry*>::TIterator It(Programs); It; ++It )
+		for( FMetalProgramEntry* Entry = It.Value(), *Next; Entry; Entry = Next )
+		{
+			Next = Entry->NextSameHash;
+			if( Entry->Program )
+				MetalReleaseProgram(Entry->Program);
+			delete Entry;
+		}
+	Programs.Empty();
+
+	// The base state outlives frames, drop what it points at.
+	FMetalRenderInterface::FSavedState& Base = RenderInterface.SavedStates[0];
+	Base.Material.Reset();
+	Base.Lightmap		= NULL;
+	Base.NumStreams		= 0;
+	Base.IndexBuffer	= NULL;
+
 	PrecacheOnFlip = 1;
+
 	unguard;
+}
+
+FMetalResource* UMetalRenderDevice::GetCachedResource(QWORD CacheId)
+{
+	FMetalResource** Found = Resources.Find(CacheId);
+	return Found ? *Found : NULL;
+}
+
+void UMetalRenderDevice::FlushResource(QWORD CacheId)
+{
+	delete GetCachedResource(CacheId);
+}
+
+UBOOL UMetalRenderDevice::ResourceCached(QWORD CacheId)
+{
+	return GetCachedResource(CacheId) != NULL;
 }
 
 UBOOL UMetalRenderDevice::Exec(const TCHAR* Cmd,FOutputDevice& Ar)
@@ -103,6 +156,12 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 
 	INT Width = 0, Height = 0;
 	FrameBegun = Backend && MetalBeginFrame(Backend,&Width,&Height);
+	if( FrameBegun )
+	{
+		DrawableWidth	= Width;
+		DrawableHeight	= Height;
+		FrameCount++;
+	}
 	LockedViewport = Viewport;
 	RenderInterface.Locked(Viewport);
 	return &RenderInterface;
@@ -136,7 +195,6 @@ void UMetalRenderDevice::ReadPixels(UViewport* Viewport,FColor* Pixels,UBOOL Fli
 
 FRenderCaps* UMetalRenderDevice::GetRenderCaps()
 {
-	// The same as OpenGLDrv once the materials draw, until then the engine takes the simplest paths.
 	RenderCaps.PixelShaderVersion			= 14;
 	RenderCaps.MaxSimultaneousTerrainLayers	= 4;
 	RenderCaps.TerrainSubdivision			= 1;

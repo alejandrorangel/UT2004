@@ -14,7 +14,9 @@
     { "name": "libdatachannel", "default-features": false, "features": ["ws"], "platform": "windows | android | osx" },
     { "name": "nlohmann-json", "platform": "windows | android | emscripten | osx" },
     { "name": "curl", "platform": "windows | android | osx" },
-    { "name": "gtest", "platform": "windows | osx" }
+    { "name": "gtest", "platform": "windows | osx" },
+    { "name": "glslang", "platform": "osx" },
+    { "name": "spirv-cross", "platform": "osx" }
   ],
   "overrides": [
     { "name": "libdatachannel", "version": "0.24.7" },
