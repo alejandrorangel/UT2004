@@ -327,6 +327,7 @@ void MetalSetRenderThread(FMetalBackend* B,bool On)
 }
 
 static void SetTargetNow(FMetalBackend* B,const FMetalTarget* Target);
+static void EndFrameNow(FMetalBackend* B,bool Present);
 
 // A triangle over the viewport, whose depth range is the clear's depth.
 static const char* ClearShaders =
@@ -424,6 +425,14 @@ void MetalSetPresentMode(FMetalBackend* B,bool VSync,bool LowLatency)
 
 bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 {
+	// The precache draws frames the engine locks and unlocks but never presents. Each held a frame slot, and
+	// with one frame in flight the next waited for it forever, so a map loaded in game froze. Such a frame is
+	// committed unseen.
+	if( B->FrameOpen )
+	{
+		B->FrameOpen = false;
+		Push(B,[](FMetalBackend* B,void*){ EndFrameNow(B,false); },nullptr);
+	}
 	// The render thread finishes the frame before, its encoding and present ran beside this frame's game.
 	Drain(B);
 	B->FrameOpen = false;
@@ -660,7 +669,8 @@ static void ClearNow(FMetalBackend* B,bool Color,float R,float G,float Bl,float 
 	B->Bound.Reset();
 }
 
-static void EndFrameNow(FMetalBackend* B)
+// Without Present the frame is committed and its drawable dropped, which frees its slot all the same.
+static void EndFrameNow(FMetalBackend* B,bool Present)
 {
 	if( !B->Commands )
 		return;
@@ -668,7 +678,7 @@ static void EndFrameNow(FMetalBackend* B)
 	SetTargetNow(B,nullptr);
 	BeginPass(B);
 	EndEncoder(B);
-	bool Capturing = B->CaptureRequested && !B->Layer.framebufferOnly;
+	bool Capturing = Present && B->CaptureRequested && !B->Layer.framebufferOnly;
 	if( Capturing )
 	{
 		id<MTLTexture> Source = B->Drawable.texture;
@@ -683,7 +693,8 @@ static void EndFrameNow(FMetalBackend* B)
 		[Blit endEncoding];
 	}
 	id<MTLCommandBuffer> Commands = B->Commands;
-	[Commands presentDrawable:B->Drawable];
+	if( Present )
+		[Commands presentDrawable:B->Drawable];
 	[Commands commit];
 	if( B->Capturing )
 	{
@@ -1484,7 +1495,7 @@ void MetalEndFrame(FMetalBackend* B)
 	if( !B->FrameOpen )
 		return;
 	B->FrameOpen = false;
-	Push(B,[](FMetalBackend* B,void*){ EndFrameNow(B); },nullptr);
+	Push(B,[](FMetalBackend* B,void*){ EndFrameNow(B,true); },nullptr);
 	Publish(B);
 }
 
