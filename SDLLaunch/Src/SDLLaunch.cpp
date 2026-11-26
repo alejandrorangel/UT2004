@@ -129,8 +129,17 @@ static void InitSplash(const TCHAR *filename)
     if (filename == NULL)
         return;
 
+#ifdef __APPLE__
+    // Cocoa has no software framebuffer, and there SDL makes a window without graphics flags an OpenGL one.
+    // Closing that after SDLDrv's window exists would unload the EGL that window draws with, as SDL counts
+    // ANGLE's load as the only one. Metal backs this window apart from GL.
+    SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "metal");
+    const SDL_WindowFlags SplashFlags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_METAL;
+#else
     // A GL backed surface would make its context current and take that away from SDLDrv's.
     SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+    const SDL_WindowFlags SplashFlags = SDL_WINDOW_BORDERLESS;
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO))
         return;
 
@@ -138,7 +147,7 @@ static void InitSplash(const TCHAR *filename)
     if (bmp == NULL)
         return;
 
-    SplashWindow = SDL_CreateWindow("", bmp->w, bmp->h, SDL_WINDOW_BORDERLESS);
+    SplashWindow = SDL_CreateWindow("", bmp->w, bmp->h, SplashFlags);
     SDL_Surface *screen = SplashWindow ? SDL_GetWindowSurface(SplashWindow) : NULL;
     if (screen != NULL)
     {

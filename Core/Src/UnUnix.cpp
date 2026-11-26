@@ -1385,7 +1385,8 @@ static void HandleSignal( int Signal )
 
 			appExit();
 		}
-		exit(1);
+		// Not exit, whose static destructors would run on the state the crash left, and can spin forever there.
+		_exit(1);
 	}
 	if ( SignalExit == 1 )
 	{
