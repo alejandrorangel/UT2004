@@ -87,6 +87,15 @@ void UALAudioSubsystem::StaticConstructor()
 	new(GetClass(),TEXT("UseVAD"				), RF_Public) UBoolProperty	(CPP_PROPERTY(UseVAD				), TEXT("ALAudio"), CPF_Config );
 	new(GetClass(),TEXT("EnhancedDenoiser"		), RF_Public) UBoolProperty	(CPP_PROPERTY(EnhancedDenoiser		), TEXT("ALAudio"), CPF_Config );
 	new(GetClass(),TEXT("UseSpatializedVoice"	), RF_Public) UBoolProperty	(CPP_PROPERTY(UseSpatializedVoice	), TEXT("ALAudio"), CPF_Config );
+	new(GetClass(),TEXT("UseReverb"				), RF_Public) UBoolProperty	(CPP_PROPERTY(UseReverb				), TEXT("ALAudio"), CPF_Config );
+	new(GetClass(),TEXT("UseOcclusion"			), RF_Public) UBoolProperty	(CPP_PROPERTY(UseOcclusion			), TEXT("ALAudio"), CPF_Config );
+	new(GetClass(),TEXT("HRTF"					), RF_Public) UIntProperty	(CPP_PROPERTY(HRTF					), TEXT("ALAudio"), CPF_Config );
+	new(GetClass(),TEXT("OutputRate"			), RF_Public) UIntProperty	(CPP_PROPERTY(OutputRate			), TEXT("ALAudio"), CPF_Config );
+	// This runs on the default object before the config loads, so inis without the keys get these.
+	UseReverb		= 1;
+	UseOcclusion	= 1;
+	HRTF			= 0;
+	OutputRate		= 0;
 	unguard;
 }
 
@@ -155,6 +164,21 @@ void UALAudioSubsystem::Shutdown()
 
 		Flush( 1 );
 
+#if WITH_EFX
+		if( EfxActive )
+		{
+			for( INT i=0; i<Sources.Num(); i++ )
+			{
+				alSourcei( Sources(i)->SourceId, AL_DIRECT_FILTER, AL_FILTER_NULL );
+				alSource3i( Sources(i)->SourceId, AL_AUXILIARY_SEND_FILTER, AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL );
+				if( Sources(i)->FilterId )
+					alDeleteFilters( 1, &Sources(i)->FilterId );
+			}
+			alDeleteAuxiliaryEffectSlots( 1, &EfxSlot );
+			alDeleteEffects( 1, &EfxEffect );
+			EfxActive = 0;
+		}
+#endif
 		for( INT i=0; i<Sources.Num(); i++ )
 			delete Sources(i);
 		Sources.Empty();
@@ -284,7 +308,27 @@ UBOOL UALAudioSubsystem::Init()
 		return 0;
 	}
 
-	ALint Caps[] = { ALC_FREQUENCY, 44100, 0 };
+	// The device's own rate unless one is asked for, OpenAL Soft resampled everything from 44.1 kHz to the 48 a Mac
+	// runs at. HRTF renders where sounds are for headphones, by default when OpenAL Soft finds them.
+	ALint Caps[8], NumCaps = 0;
+	if( OutputRate > 0 )
+	{
+		Caps[NumCaps++] = ALC_FREQUENCY;
+		Caps[NumCaps++] = OutputRate;
+	}
+#if WITH_EFX
+	if( alcIsExtensionPresent( SoundDevice, (ALubyte*) "ALC_SOFT_HRTF" ) )
+	{
+		Caps[NumCaps++] = ALC_HRTF_SOFT;
+		Caps[NumCaps++] = HRTF == 1 ? ALC_TRUE : HRTF == 2 ? ALC_FALSE : ALC_DONT_CARE_SOFT;
+	}
+	if( alcIsExtensionPresent( SoundDevice, (ALubyte*) "ALC_EXT_EFX" ) )
+	{
+		Caps[NumCaps++] = ALC_MAX_AUXILIARY_SENDS;
+		Caps[NumCaps++] = 1;
+	}
+#endif
+	Caps[NumCaps] = 0;
 	guard(alcCreateContext);
 	SoundContext = alcCreateContext( SoundDevice, Caps );
 	unguard;
@@ -405,6 +449,10 @@ UBOOL UALAudioSubsystem::Init()
 		}
 		unguard;
 	#endif
+
+#if WITH_EFX
+	InitEFX();
+#endif
 
 	#ifndef WIN32
 	alcProcessContext( SoundContext );
@@ -549,6 +597,16 @@ void UALAudioSubsystem::PlaySound( FSoundSource* InSource )
             alEAXSet(&DSPROPSETID_EAX30_BufferProperties, DSPROPERTY_EAXBUFFER_OCCLUSION, sid, &Occlusion, sizeof(Occlusion));
 		else
 			alEAXSet(&DSPROPSETID_EAX20_BufferProperties, DSPROPERTY_EAX20BUFFER_OCCLUSION, sid, &Occlusion, sizeof(Occlusion));
+	}
+#endif
+
+#if WITH_EFX
+	// What plays in the world reverberates in its zone, the announcer, the music and the menus do not.
+	if( EfxActive )
+	{
+		UBOOL InWorld = !(Source->Flags & (SF_No3D | SF_Music | SF_Voice));
+		alSource3i( sid, AL_AUXILIARY_SEND_FILTER, InWorld ? EfxSlot : AL_EFFECTSLOT_NULL, 0, AL_FILTER_NULL );
+		SetOcclusion( Source );
 	}
 #endif
 
@@ -986,12 +1044,169 @@ void UALAudioSubsystem::FindProcs( UBOOL AllowExt )
 	unguard;
 }
 
+#if WITH_EFX
+//
+//	UALAudioSubsystem::InitEFX
+//
+// One reverb for the zone the listener is in, which every source in the world sends to, and a low pass
+// per source for its occlusion. Where EAX works, as with Creative's drivers, it keeps the job.
+void UALAudioSubsystem::InitEFX()
+{
+	guard(UALAudioSubsystem::InitEFX);
+
+	EfxActive = EfxEAXReverb = 0;
+	EfxEffect = EfxSlot = 0;
+	ALint Rate = 0, Hrtf = 0;
+	alcGetIntegerv( SoundDevice, ALC_FREQUENCY, 1, &Rate );
+	if( alcIsExtensionPresent( SoundDevice, (ALubyte*) "ALC_SOFT_HRTF" ) )
+		alcGetIntegerv( SoundDevice, ALC_HRTF_SOFT, 1, &Hrtf );
+	debugf( TEXT("ALAudio: output at %i Hz, HRTF %s"), Rate, Hrtf ? TEXT("on") : TEXT("off") );
+
+#if SUPPORTS_EAX
+	if( alEAXSet )
+		return;
+#endif
+	if( (!UseReverb && !UseOcclusion) || !alcIsExtensionPresent( SoundDevice, (ALubyte*) "ALC_EXT_EFX" ) )
+		return;
+
+	#define FIND_EFX(Name,Type) Name = (Type) alGetProcAddress( (ALubyte*) #Name )
+	FIND_EFX( alGenEffects, LPALGENEFFECTS );
+	FIND_EFX( alDeleteEffects, LPALDELETEEFFECTS );
+	FIND_EFX( alEffecti, LPALEFFECTI );
+	FIND_EFX( alEffectf, LPALEFFECTF );
+	FIND_EFX( alGenAuxiliaryEffectSlots, LPALGENAUXILIARYEFFECTSLOTS );
+	FIND_EFX( alDeleteAuxiliaryEffectSlots, LPALDELETEAUXILIARYEFFECTSLOTS );
+	FIND_EFX( alAuxiliaryEffectSloti, LPALAUXILIARYEFFECTSLOTI );
+	FIND_EFX( alGenFilters, LPALGENFILTERS );
+	FIND_EFX( alDeleteFilters, LPALDELETEFILTERS );
+	FIND_EFX( alFilteri, LPALFILTERI );
+	FIND_EFX( alFilterf, LPALFILTERF );
+	*(void**)&alSource3i = alGetProcAddress( (ALubyte*) "alSource3i" );
+	#undef FIND_EFX
+	if( !alGenEffects || !alDeleteEffects || !alEffecti || !alEffectf || !alGenAuxiliaryEffectSlots || !alDeleteAuxiliaryEffectSlots
+	||	!alAuxiliaryEffectSloti || !alGenFilters || !alDeleteFilters || !alFilteri || !alFilterf || !alSource3i )
+		return;
+
+	alError( TEXT("Emptying error stack"), 0 );
+	alGenAuxiliaryEffectSlots( 1, &EfxSlot );
+	alGenEffects( 1, &EfxEffect );
+	if( alError( TEXT("InitEFX (creating the reverb)") ) )
+		return;
+	alEffecti( EfxEffect, AL_EFFECT_TYPE, AL_EFFECT_EAXREVERB );
+	EfxEAXReverb = !alError( TEXT("InitEFX (EAX reverb)"), 0 );
+	if( !EfxEAXReverb )
+		alEffecti( EfxEffect, AL_EFFECT_TYPE, AL_EFFECT_REVERB );
+	// Until the first zone, nothing reverberates.
+	alAuxiliaryEffectSloti( EfxSlot, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL );
+
+	for( INT i=0; i<Sources.Num(); i++ )
+	{
+		alGenFilters( 1, &Sources(i)->FilterId );
+		alFilteri( Sources(i)->FilterId, AL_FILTER_TYPE, AL_FILTER_LOWPASS );
+	}
+	if( alError( TEXT("InitEFX (creating the filters)") ) )
+		return;
+	EfxActive = 1;
+	debugf( TEXT("ALAudio: EFX %s reverb for the zones%s"), EfxEAXReverb ? TEXT("EAX") : TEXT("standard"), UseOcclusion ? TEXT(", occlusion as a low pass") : TEXT("") );
+
+	unguard;
+}
+
+//
+//	UALAudioSubsystem::ApplyReverb
+//
+// The zone's I3DL2 listener as EFX reverb, levels from millibels to gains and the size to a density as
+// OpenAL Soft's own EAX emulation does. Out of range values are refused by EFX, so all are clamped.
+void UALAudioSubsystem::ApplyReverb( UI3DL2Listener* Effect )
+{
+	guard(UALAudioSubsystem::ApplyReverb);
+
+	if( !Effect || !UseReverb )
+	{
+		alAuxiliaryEffectSloti( EfxSlot, AL_EFFECTSLOT_EFFECT, AL_EFFECT_NULL );
+		return;
+	}
+	#define LEVEL(mB) appPow( 10.f, (mB) / 2000.f )
+	FLOAT Density = Min( Effect->EnvironmentSize * Effect->EnvironmentSize * Effect->EnvironmentSize / 16.f, 1.f );
+	if( EfxEAXReverb )
+	{
+		alEffectf( EfxEffect, AL_EAXREVERB_DENSITY,					Clamp<FLOAT>( Density, AL_EAXREVERB_MIN_DENSITY, AL_EAXREVERB_MAX_DENSITY ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_DIFFUSION,				Clamp<FLOAT>( Effect->EnvironmentDiffusion, AL_EAXREVERB_MIN_DIFFUSION, AL_EAXREVERB_MAX_DIFFUSION ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_GAIN,					Clamp<FLOAT>( LEVEL(Effect->Room), AL_EAXREVERB_MIN_GAIN, AL_EAXREVERB_MAX_GAIN ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_GAINHF,					Clamp<FLOAT>( LEVEL(Effect->RoomHF), AL_EAXREVERB_MIN_GAINHF, AL_EAXREVERB_MAX_GAINHF ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_GAINLF,					Clamp<FLOAT>( LEVEL(Effect->RoomLF), AL_EAXREVERB_MIN_GAINLF, AL_EAXREVERB_MAX_GAINLF ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_DECAY_TIME,				Clamp<FLOAT>( Effect->DecayTime, AL_EAXREVERB_MIN_DECAY_TIME, AL_EAXREVERB_MAX_DECAY_TIME ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_DECAY_HFRATIO,			Clamp<FLOAT>( Effect->DecayHFRatio, AL_EAXREVERB_MIN_DECAY_HFRATIO, AL_EAXREVERB_MAX_DECAY_HFRATIO ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_DECAY_LFRATIO,			Clamp<FLOAT>( Effect->DecayLFRatio, AL_EAXREVERB_MIN_DECAY_LFRATIO, AL_EAXREVERB_MAX_DECAY_LFRATIO ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_REFLECTIONS_GAIN,		Clamp<FLOAT>( LEVEL(Effect->Reflections), AL_EAXREVERB_MIN_REFLECTIONS_GAIN, AL_EAXREVERB_MAX_REFLECTIONS_GAIN ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_REFLECTIONS_DELAY,		Clamp<FLOAT>( Effect->ReflectionsDelay, AL_EAXREVERB_MIN_REFLECTIONS_DELAY, AL_EAXREVERB_MAX_REFLECTIONS_DELAY ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_LATE_REVERB_GAIN,		Clamp<FLOAT>( LEVEL(Effect->Reverb), AL_EAXREVERB_MIN_LATE_REVERB_GAIN, AL_EAXREVERB_MAX_LATE_REVERB_GAIN ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_LATE_REVERB_DELAY,		Clamp<FLOAT>( Effect->ReverbDelay, AL_EAXREVERB_MIN_LATE_REVERB_DELAY, AL_EAXREVERB_MAX_LATE_REVERB_DELAY ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_ECHO_TIME,				Clamp<FLOAT>( Effect->EchoTime, AL_EAXREVERB_MIN_ECHO_TIME, AL_EAXREVERB_MAX_ECHO_TIME ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_ECHO_DEPTH,				Clamp<FLOAT>( Effect->EchoDepth, AL_EAXREVERB_MIN_ECHO_DEPTH, AL_EAXREVERB_MAX_ECHO_DEPTH ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_MODULATION_TIME,			Clamp<FLOAT>( Effect->ModulationTime, AL_EAXREVERB_MIN_MODULATION_TIME, AL_EAXREVERB_MAX_MODULATION_TIME ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_MODULATION_DEPTH,		Clamp<FLOAT>( Effect->ModulationDepth, AL_EAXREVERB_MIN_MODULATION_DEPTH, AL_EAXREVERB_MAX_MODULATION_DEPTH ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_AIR_ABSORPTION_GAINHF,	Clamp<FLOAT>( LEVEL(Effect->AirAbsorptionHF), AL_EAXREVERB_MIN_AIR_ABSORPTION_GAINHF, AL_EAXREVERB_MAX_AIR_ABSORPTION_GAINHF ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_HFREFERENCE,				Clamp<FLOAT>( Effect->HFReference, AL_EAXREVERB_MIN_HFREFERENCE, AL_EAXREVERB_MAX_HFREFERENCE ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_LFREFERENCE,				Clamp<FLOAT>( Effect->LFReference, AL_EAXREVERB_MIN_LFREFERENCE, AL_EAXREVERB_MAX_LFREFERENCE ) );
+		alEffectf( EfxEffect, AL_EAXREVERB_ROOM_ROLLOFF_FACTOR,		Clamp<FLOAT>( Effect->RoomRolloffFactor, AL_EAXREVERB_MIN_ROOM_ROLLOFF_FACTOR, AL_EAXREVERB_MAX_ROOM_ROLLOFF_FACTOR ) );
+		alEffecti( EfxEffect, AL_EAXREVERB_DECAY_HFLIMIT,			Effect->bDecayHFLimit ? AL_TRUE : AL_FALSE );
+	}
+	else
+	{
+		alEffectf( EfxEffect, AL_REVERB_DENSITY,				Clamp<FLOAT>( Density, AL_REVERB_MIN_DENSITY, AL_REVERB_MAX_DENSITY ) );
+		alEffectf( EfxEffect, AL_REVERB_DIFFUSION,				Clamp<FLOAT>( Effect->EnvironmentDiffusion, AL_REVERB_MIN_DIFFUSION, AL_REVERB_MAX_DIFFUSION ) );
+		alEffectf( EfxEffect, AL_REVERB_GAIN,					Clamp<FLOAT>( LEVEL(Effect->Room), AL_REVERB_MIN_GAIN, AL_REVERB_MAX_GAIN ) );
+		alEffectf( EfxEffect, AL_REVERB_GAINHF,					Clamp<FLOAT>( LEVEL(Effect->RoomHF), AL_REVERB_MIN_GAINHF, AL_REVERB_MAX_GAINHF ) );
+		alEffectf( EfxEffect, AL_REVERB_DECAY_TIME,				Clamp<FLOAT>( Effect->DecayTime, AL_REVERB_MIN_DECAY_TIME, AL_REVERB_MAX_DECAY_TIME ) );
+		alEffectf( EfxEffect, AL_REVERB_DECAY_HFRATIO,			Clamp<FLOAT>( Effect->DecayHFRatio, AL_REVERB_MIN_DECAY_HFRATIO, AL_REVERB_MAX_DECAY_HFRATIO ) );
+		alEffectf( EfxEffect, AL_REVERB_REFLECTIONS_GAIN,		Clamp<FLOAT>( LEVEL(Effect->Reflections), AL_REVERB_MIN_REFLECTIONS_GAIN, AL_REVERB_MAX_REFLECTIONS_GAIN ) );
+		alEffectf( EfxEffect, AL_REVERB_REFLECTIONS_DELAY,		Clamp<FLOAT>( Effect->ReflectionsDelay, AL_REVERB_MIN_REFLECTIONS_DELAY, AL_REVERB_MAX_REFLECTIONS_DELAY ) );
+		alEffectf( EfxEffect, AL_REVERB_LATE_REVERB_GAIN,		Clamp<FLOAT>( LEVEL(Effect->Reverb), AL_REVERB_MIN_LATE_REVERB_GAIN, AL_REVERB_MAX_LATE_REVERB_GAIN ) );
+		alEffectf( EfxEffect, AL_REVERB_LATE_REVERB_DELAY,		Clamp<FLOAT>( Effect->ReverbDelay, AL_REVERB_MIN_LATE_REVERB_DELAY, AL_REVERB_MAX_LATE_REVERB_DELAY ) );
+		alEffectf( EfxEffect, AL_REVERB_AIR_ABSORPTION_GAINHF,	Clamp<FLOAT>( LEVEL(Effect->AirAbsorptionHF), AL_REVERB_MIN_AIR_ABSORPTION_GAINHF, AL_REVERB_MAX_AIR_ABSORPTION_GAINHF ) );
+		alEffectf( EfxEffect, AL_REVERB_ROOM_ROLLOFF_FACTOR,	Clamp<FLOAT>( Effect->RoomRolloffFactor, AL_REVERB_MIN_ROOM_ROLLOFF_FACTOR, AL_REVERB_MAX_ROOM_ROLLOFF_FACTOR ) );
+		alEffecti( EfxEffect, AL_REVERB_DECAY_HFLIMIT,			Effect->bDecayHFLimit ? AL_TRUE : AL_FALSE );
+	}
+	#undef LEVEL
+	// The slot takes a copy of the effect, a changed effect is attached again.
+	alAuxiliaryEffectSloti( EfxSlot, AL_EFFECTSLOT_EFFECT, EfxEffect );
+	alError( TEXT("ApplyReverb") );
+
+	unguard;
+}
+
+//
+//	UALAudioSubsystem::SetOcclusion
+//
+// The engine shrinks a sound's radius without line of sight, EAX took the ratio as its occlusion in millibels.
+// The same low pass: the highs by the ratio, the lows by a quarter of it in millibels, EAX's default ratio.
+void UALAudioSubsystem::SetOcclusion( FALSoundSource* Source )
+{
+	if( !Source->FilterId )
+		return;
+	FLOAT Ratio = (!UseOcclusion || (Source->Flags & SF_No3D) || Source->Radius <= 0.f) ? 1.f : Clamp( Source->UsedRadius / Source->Radius, 0.00001f, 1.f );
+	alFilterf( Source->FilterId, AL_LOWPASS_GAIN, appPow( Ratio, 0.25f ) );
+	alFilterf( Source->FilterId, AL_LOWPASS_GAINHF, Ratio );
+	alSourcei( Source->SourceId, AL_DIRECT_FILTER, Source->FilterId );
+}
+#endif
+
 //
 //	UALAudioSubsystem::SetEAXEffect
 //
 void UALAudioSubsystem::SetEAXEffect()
 {
 	guard(UALAudioSubsystem::SetEAXEffect);
+
+#if WITH_EFX
+	if( EfxActive )
+	{
+		if( GIsEditor || Listener->EAXEffect != Listener->LastEAXEffect )
+			ApplyReverb( Listener->EAXEffect );
+		return;
+	}
+#endif
 
 #if SUPPORTS_EAX
 	// Do nothing if EAX isn't supported.
@@ -1226,6 +1441,7 @@ FALSoundSource::FALSoundSource( UALAudioSubsystem* InAudioSubsystem )
 	Paused		= 0;
 	SourceId	= -1;
 	Buffer		= NULL;
+	FilterId	= 0;
 	unguard;
 }
 
@@ -1272,6 +1488,10 @@ UBOOL FALSoundSource::Update( FLOAT DeltaTime )
 
 		UALAudioSubsystem::alSourcefv( SourceId, AL_POSITION			, (ALfloat *) &ALLocation );
 		UALAudioSubsystem::alSourcef ( SourceId, AL_REFERENCE_DISTANCE	, UsedRadius * AUDIO_DISTANCE_FACTOR );
+#if WITH_EFX
+		if( AudioSubsystem->EfxActive )
+			AudioSubsystem->SetOcclusion( this );
+#endif
 
 #if SUPPORTS_EAX
 		if( AudioSubsystem->alEAXSet != NULL )

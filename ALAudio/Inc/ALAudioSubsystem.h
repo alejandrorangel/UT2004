@@ -24,6 +24,14 @@ Revision history:
 #include "AL/al.h"
 #include "AL/alc.h"
 
+// OpenAL Soft's effects, which play the zones' reverb where EAX is missing, as on macOS and Linux, and the
+// output options it adds. The web build's OpenAL has neither.
+#if !__EMSCRIPTEN__
+#define WITH_EFX 1
+#include "AL/alext.h"
+#include "AL/efx.h"
+#endif
+
 #ifdef WIN32
 #define SUPPORTS_EAX 1
 #endif
@@ -106,6 +114,7 @@ public:
 	UBOOL						Paused;
 	ALuint						SourceId;
 	FALSoundBuffer*				Buffer;
+	ALuint						FilterId;	// The low pass of its occlusion, 0 without EFX.
 };
 
 
@@ -154,6 +163,11 @@ class ALAUDIO_API UALAudioSubsystem : public UAudioSubsystem
 	// Helper functions.
 	virtual void SetTransientSource( FSoundSource* Source );
 	virtual void SetEAXEffect();
+#if WITH_EFX
+	void InitEFX();
+	void ApplyReverb( class UI3DL2Listener* Effect );
+	void SetOcclusion( FALSoundSource* Source );
+#endif
 
 	// Query functions.
 	virtual FSoundSource* GetSource( INT SourceIndex ) { return Sources(SourceIndex); }
@@ -185,6 +199,26 @@ class ALAUDIO_API UALAudioSubsystem : public UAudioSubsystem
 
 	// Error handling.
 	static UBOOL alError( TCHAR* Text, UBOOL Log = 1 );
+
+#if WITH_EFX
+	// EFX, found through alGetProcAddress once a context is current.
+	LPALGENEFFECTS					alGenEffects;
+	LPALDELETEEFFECTS				alDeleteEffects;
+	LPALEFFECTI						alEffecti;
+	LPALEFFECTF						alEffectf;
+	LPALGENAUXILIARYEFFECTSLOTS		alGenAuxiliaryEffectSlots;
+	LPALDELETEAUXILIARYEFFECTSLOTS	alDeleteAuxiliaryEffectSlots;
+	LPALAUXILIARYEFFECTSLOTI		alAuxiliaryEffectSloti;
+	LPALGENFILTERS					alGenFilters;
+	LPALDELETEFILTERS				alDeleteFilters;
+	LPALFILTERI						alFilteri;
+	LPALFILTERF						alFilterf;
+	void (AL_APIENTRY *alSource3i)( ALuint Source, ALenum Param, ALint V1, ALint V2, ALint V3 );
+	ALuint							EfxEffect,
+									EfxSlot;
+	UBOOL							EfxActive,
+									EfxEAXReverb;	// The EAX reverb effect, otherwise the standard one with fewer controls.
+#endif
 
 protected:
 	// Variables.
@@ -228,7 +262,11 @@ protected:
 								UseLowQualitySound,
 								UseVAD,
 								EnhancedDenoiser,
-								UseSpatializedVoice;
+								UseSpatializedVoice,
+								UseReverb,		// Each zone's reverb through EFX where EAX is missing.
+								UseOcclusion;	// Sounds without line of sight are muffled through EFX.
+	INT							HRTF,			// 0 lets OpenAL Soft decide, as for headphones, 1 always, 2 never.
+								OutputRate;		// Hz, 0 for the output device's own rate.
 
 	friend class FALSoundSource;
 	friend class FALSoundBuffer;
