@@ -324,9 +324,12 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 		FrameCount++;
 		// Window resizes and the menu's settings reach the device without SetRes.
 		INT Scale = Clamp(ResolutionScale,50,100);
-		CreateWorld((Width * Scale + 99) / 100,(Height * Scale + 99) / 100,Antialiasing ? 4 : 0,(ScreenSpaceReflections || GlobalIllumination) ? MET_Max : 0);
 		// Eight points of the Halton sequence in bases 2 and 3 cover the pixel evenly before they repeat.
 		TemporalActive = TemporalUpscaling && SupportsTemporalUpscaling;
+		// The motion target sits behind the other two, which the temporal scaler needs as well.
+		CreateWorld((Width * Scale + 99) / 100,(Height * Scale + 99) / 100,Antialiasing ? 4 : 0,(ScreenSpaceReflections || GlobalIllumination || TemporalActive) ? MET_Max : 0,TemporalActive);
+		Exchange(RenderInterface.Transforms,RenderInterface.PrevTransforms);
+		RenderInterface.Transforms.Empty();
 		JitterX = JitterY = 0.f;
 		if( TemporalActive )
 		{
@@ -398,9 +401,9 @@ void UMetalRenderDevice::ReadPixels(UViewport* Viewport,FColor* Pixels,UBOOL Fli
 	unguard;
 }
 
-void UMetalRenderDevice::CreateWorld(INT Width,INT Height,INT Samples,INT Extra)
+void UMetalRenderDevice::CreateWorld(INT Width,INT Height,INT Samples,INT Extra,UBOOL Velocity)
 {
-	if( World.Color && World.Width == Width && World.Height == Height && World.Samples == Samples && (World.Extra[0] != NULL) == (Extra > 0) )
+	if( World.Color && World.Width == Width && World.Height == Height && World.Samples == Samples && (World.Extra[0] != NULL) == (Extra > 0) && (World.Velocity != NULL) == (Velocity != 0) )
 		return;
 	DestroyWorld();
 	World.Width		= Width;
@@ -419,11 +422,17 @@ void UMetalRenderDevice::CreateWorld(INT Width,INT Height,INT Samples,INT Extra)
 		if( Samples )
 			World.MultisampleExtra[i] = MetalCreateTarget(Backend,MPF_RGBA8,Width,Height,Samples);
 	}
+	if( Velocity )
+	{
+		World.Velocity = MetalCreateTarget(Backend,MPF_RGBA16F,Width,Height,1);
+		if( Samples )
+			World.MultisampleVelocity = MetalCreateTarget(Backend,MPF_RGBA16F,Width,Height,Samples);
+	}
 }
 
 void UMetalRenderDevice::DestroyWorld()
 {
-	FMetalTexture* Textures[] = { World.Color, World.Depth, World.MultisampleColor, World.MultisampleDepth, World.Extra[0], World.Extra[1], World.MultisampleExtra[0], World.MultisampleExtra[1] };
+	FMetalTexture* Textures[] = { World.Color, World.Depth, World.MultisampleColor, World.MultisampleDepth, World.Extra[0], World.Extra[1], World.MultisampleExtra[0], World.MultisampleExtra[1], World.Velocity, World.MultisampleVelocity };
 	for( INT i=0; i<ARRAY_COUNT(Textures); i++ )
 		if( Textures[i] )
 			MetalReleaseTexture(Textures[i]);
@@ -692,7 +701,8 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 			MotionPass.Set("Proj",Proj);
 			MotionPass.Set("Reproject",&Reproject.M[0][0],sizeof(FMatrix));
 			MotionPass.Set("PrevProj",PrevProj);
-			FMetalPostInput Motion[] = { { "Depth", World.Depth } };
+			MotionPass.Set("HasVelocity",World.Velocity && PrevViewValid ? 1.f : 0.f);
+			FMetalPostInput Motion[] = { { "Depth", World.Depth }, { "Velocity", World.Velocity ? World.Velocity : World.Color } };
 			DrawFullscreen(MotionPass,MotionTarget.Texture,MotionTarget.Width,MotionTarget.Height,Motion,ARRAY_COUNT(Motion));
 			// Without a view last frame, as after a cut or a load, the history is of something else.
 			Upscaled = MetalUpscaleTemporal(Backend,ScaledTarget.Texture,World.Depth,MotionTarget.Texture,DrawableWidth,DrawableHeight,JitterX,JitterY,!ViewValid || !PrevViewValid);
@@ -710,6 +720,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	if( ViewValid )
 	{
 		PrevWorldToCamera	= WorldToCamera;
+		PrevWorldToScreen	= WorldToCamera * CameraToScreen;
 		PrevProj			= Proj;
 	}
 

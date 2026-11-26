@@ -131,13 +131,18 @@ UBOOL FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverl
 	}
 	else if( InWorld && World.Color )
 	{
-		Target.NumColors	= World.Extra[0] ? 1 + MET_Max : 1;
+		Target.NumColors	= World.Extra[0] ? 1 + MET_Max + (World.Velocity ? 1 : 0) : 1;
 		Target.Color[0]		= World.Samples ? World.MultisampleColor : World.Color;
 		Target.Resolve[0]	= World.Samples ? World.Color : NULL;
 		for( INT i=0; World.Extra[0] && i<MET_Max; i++ )
 		{
 			Target.Color[1 + i]		= World.Samples ? World.MultisampleExtra[i] : World.Extra[i];
 			Target.Resolve[1 + i]	= World.Samples ? World.Extra[i] : NULL;
+		}
+		if( World.Extra[0] && World.Velocity )
+		{
+			Target.Color[1 + MET_Max]	= World.Samples ? World.MultisampleVelocity : World.Velocity;
+			Target.Resolve[1 + MET_Max]	= World.Samples ? World.Velocity : NULL;
 		}
 		Target.Depth		= World.Samples ? World.MultisampleDepth : World.Depth;
 		Target.DepthResolve	= World.Samples ? World.Depth : NULL;
@@ -661,6 +666,36 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	if( P->UniformSize )
 		appMemzero(&Uniforms(0),P->UniformSize);
 	PutUniform(Uniforms,P->Uniforms[MU_LocalToWorld],&S->LocalToWorld.M[0][0],sizeof(FMatrix));
+	// Where the object stood the frame before, for the motion the temporal scaler follows. A mesh several objects
+	// share, like pickups of one kind, is told apart by the nearest of last frame's transforms. What has none
+	// near enough, as something just spawned, counts as standing still.
+	FMatrix PrevLocalToWorld = S->LocalToWorld;
+	if( RenDev->TemporalActive && InWorld && !ViewModel && !S->RenderTarget && S->Source && S->LocalToWorld != FMatrix::Identity )
+	{
+		QWORD	Key = S->Source->GetCacheId() ^ ((QWORD)FirstIndex << 40) ^ ((QWORD)NumPrimitives << 16);
+		FVector	Origin(S->LocalToWorld.M[3][0],S->LocalToWorld.M[3][1],S->LocalToWorld.M[3][2]);
+		if( TArray<FMatrix>* Before = PrevTransforms.Find(Key) )
+		{
+			FLOAT Best = 512.f * 512.f;
+			for( INT i=0; i<Before->Num(); i++ )
+			{
+				const FMatrix& M = (*Before)(i);
+				FLOAT Distance = (FVector(M.M[3][0],M.M[3][1],M.M[3][2]) - Origin).SizeSquared();
+				if( Distance < Best )
+				{
+					Best = Distance;
+					PrevLocalToWorld = M;
+				}
+			}
+		}
+		TArray<FMatrix>* Now = Transforms.Find(Key);
+		if( !Now )
+			Now = &Transforms.Set(Key,TArray<FMatrix>());
+		// Lighting passes draw an object again with the same transform.
+		if( Now->Num() < 64 && (!Now->Num() || appMemcmp(&Now->Last(),&S->LocalToWorld,sizeof(FMatrix)) != 0) )
+			Now->AddItem(S->LocalToWorld);
+	}
+	PutUniform(Uniforms,P->Uniforms[MU_PrevLocalToWorld],&PrevLocalToWorld.M[0][0],sizeof(FMatrix));
 	if( P->Uniforms[MU_NormalToWorld] != INDEX_NONE )
 	{
 		// Normals take the inverse transpose, so scaled meshes light correctly. A std140 mat3 has padded columns.
@@ -718,6 +753,8 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	static FGLSLSceneBlock Scene;
 	appMemzero(&Scene,sizeof(Scene));
 	Scene.WorldToCamera		= S->WorldToCamera;
+	// The player's view the frame before. Other views, as the weapon's and the sky zone's, show no motion of their own.
+	Scene.PrevWorldToScreen	= RenDev->TemporalActive && RenDev->PrevViewValid && InWorld && !ViewModel && !S->RenderTarget ? RenDev->PrevWorldToScreen : S->WorldToCamera * S->CameraToScreen;
 	Scene.CameraToScreen	= S->CameraToScreen;
 	// D3D pixel centres sit on integer coordinates. The world is drawn upside down, see MetalDrv.h.
 	FLOAT Flip = BottomUp ? -1.f : 1.f;
@@ -795,6 +832,9 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	if( !AlphaMask )
 		for( INT i=0; i<METAL_MAX_COLOR_TARGETS; i++ )
 			D.MaskOff[i] = MCH_Alpha;
+	// The motion belongs to the surface that holds the depth, what is blended over it leaves it.
+	if( D.Blend || !D.DepthWrite || !WorldTarget )
+		D.MaskOff[1 + MET_Max] = MCH_All;
 	MetalDraw(RenDev->Backend,&D);
 
 	// The mask that keeps blended draws off the heat haze covers every target, so a puddle's reflectivity is

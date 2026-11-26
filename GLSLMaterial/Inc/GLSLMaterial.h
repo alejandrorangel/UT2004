@@ -127,6 +127,7 @@ struct FGLSLSceneBlock
 			LightDirection[GLSL_MAX_LIGHTS],
 			LightColor[GLSL_MAX_LIGHTS],
 			LightParams[GLSL_MAX_LIGHTS];
+	FMatrix	PrevWorldToScreen;	// The view the frame before, for the motion a temporal upscaler reads.
 };
 
 // The light as SampleIntensity in the shaders lights with it, for SetLight.

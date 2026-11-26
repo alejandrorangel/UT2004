@@ -21,7 +21,7 @@ enum
 	METAL_MAX_ATTRIBUTES	= 16,
 	METAL_MAX_STREAMS		= 9,	// Eight vertex streams and the instances.
 	METAL_MAX_TEXTURES		= METAL_MAX_SHADER_TEXTURES,
-	METAL_MAX_COLOR_TARGETS	= 3,
+	METAL_MAX_COLOR_TARGETS	= 4,
 };
 
 // Creates the device, the queue and the CAMetalLayer of the window, which needs SDL_WINDOW_METAL.
@@ -80,6 +80,7 @@ enum EMetalPixelFormat
 	MPF_RGB10A2,
 	MPF_Depth,
 	MPF_RG16F,	// Motion vectors.
+	MPF_RGBA16F,
 	// Uploaded from floats with MetalUploadFloats.
 	MPF_R16F,
 	MPF_R32F,

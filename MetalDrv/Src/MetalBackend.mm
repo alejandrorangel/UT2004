@@ -809,6 +809,7 @@ static MTLPixelFormat PixelFormat(int Format)
 	case MPF_R16F:		return MTLPixelFormatR16Float;
 	case MPF_R32F:		return MTLPixelFormatR32Float;
 	case MPF_RG16F:		return MTLPixelFormatRG16Float;
+	case MPF_RGBA16F:	return MTLPixelFormatRGBA16Float;
 	default:			return MTLPixelFormatBGRA8Unorm;
 	}
 }

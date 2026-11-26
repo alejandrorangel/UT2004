@@ -1293,6 +1293,7 @@ public:
 	"	vec4 LightDirection[8];\n" \
 	"	vec4 LightColor[8];\n" \
 	"	vec4 LightParams[8];\n" \
+	"	mat4 PrevWorldToScreen;\n" \
 	"};\n"
 
 const ANSICHAR* GLSLVertexShader =
@@ -1313,6 +1314,11 @@ const ANSICHAR* GLSLVertexShader =
 	"out vec4 vTexCoord0, vTexCoord2, vTexCoord3, vTexCoord4, vTexCoord5, vTexCoord6, vTexCoord7;\n"
 	// The lightmap coordinate, an edge pixel must not leave the surface's atlas rectangle.
 	"centroid out vec4 vTexCoord1;\n"
+	// Where the vertex is on screen and was the frame before, without the jitter, for a temporal upscaler.
+	"#ifdef VELOCITY\n"
+	"uniform mat4 PrevLocalToWorld;\n"
+	"out vec4 vClip, vPrevClip;\n"
+	"#endif\n"
 	"#ifdef INSTANCED\n"
 	"in vec4 aInstance0, aInstance1, aInstance2, aInstance3;\n"
 	"uniform mat4 WorldToLightmap;\n"
@@ -1374,6 +1380,15 @@ const ANSICHAR* GLSLVertexShader =
 	"#endif\n"
 	"	vec4 CameraPos = WorldToCamera * WorldPos;\n"
 	"	vec4 P = CameraToScreen * CameraPos;\n"
+	"#ifdef VELOCITY\n"
+	"	vClip = P;\n"
+	// Plants stand still, what sways in the wind is not followed.
+	"#ifdef INSTANCED\n"
+	"	vPrevClip = PrevWorldToScreen * WorldPos;\n"
+	"#else\n"
+	"	vPrevClip = PrevWorldToScreen * (PrevLocalToWorld * vec4(aPosition.xyz, 1.0));\n"
+	"#endif\n"
+	"#endif\n"
 	// D3D depth runs from 0 to 1, D3D pixel centres sit on integer coordinates and
 	// render targets are flipped so they are stored top down like in D3D.
 	"	P.y *= ClipAdjust.x;\n"
@@ -1436,6 +1451,11 @@ const ANSICHAR* GLSLFragmentPrologue =
 	"layout(location = 1) out vec4 Reflection;\n"
 	// The surface colour before lighting, which the global illumination tints the bounced light with.
 	"layout(location = 2) out vec4 Albedo;\n"
+	// How far the surface moved on screen since the frame before, in texture coordinates, with 1 in W where it is known.
+	"#ifdef VELOCITY\n"
+	"in vec4 vClip, vPrevClip;\n"
+	"layout(location = 3) out vec4 Velocity;\n"
+	"#endif\n"
 	// FDynamicLight::SampleIntensity per pixel. Light types: 0 sunlight, 1 cylinder,
 	// 2 non incidence, 3 quadratic non incidence, 4 point, 5 spot.
 	"float SampleIntensity(int i, vec3 P, vec3 N)\n"
@@ -1615,6 +1635,10 @@ FString GLSLFragmentSource(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Inp
 		  TEXT("\tgl_SampleMask[0] = Mask;\n")
 		  TEXT("#endif\n")
 		: TEXT("");
-	FString Fragment = FString(GLSLFragmentPrologue) + Fade + Writer.Declarations() + TEXT("void main()\n{\n") + Dissolve + Body + TEXT("}\n");
+	const TCHAR* Velocity =
+		TEXT("#ifdef VELOCITY\n")
+		TEXT("\tVelocity = vPrevClip.w > 0.0 ? vec4((vPrevClip.xy / vPrevClip.w - vClip.xy / vClip.w) * 0.5, 0.0, 1.0) : vec4(0.0);\n")
+		TEXT("#endif\n");
+	FString Fragment = FString(GLSLFragmentPrologue) + Fade + Writer.Declarations() + TEXT("void main()\n{\n") + Dissolve + Body + Velocity + TEXT("}\n");
 	return Fragment;
 }

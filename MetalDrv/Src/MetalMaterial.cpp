@@ -36,7 +36,7 @@ static QWORD HashText(QWORD Hash,const ANSICHAR* Text)
 	return Hash;
 }
 
-FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment,UMaterial* Material)
+FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,UBOOL Velocity,const FString& Fragment,UMaterial* Material)
 {
 	guard(UMetalRenderDevice::BuildProgram);
 
@@ -49,15 +49,23 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 		Entry->Uniforms[i] = INDEX_NONE;
 
 	// The shader is ANSI already, assembled without TCHAR conversions.
-	const ANSICHAR* Header = Instanced ? "#version 300 es\n#define INSTANCED\n" : "#version 300 es\n";
+	static const ANSICHAR* Headers[4] = { "#version 300 es\n", "#version 300 es\n#define INSTANCED\n", "#version 300 es\n#define VELOCITY\n", "#version 300 es\n#define VELOCITY\n#define INSTANCED\n" };
+	const ANSICHAR* Header = Headers[(Instanced ? 1 : 0) | (Velocity ? 2 : 0)];
 	TArray<ANSICHAR> VertexText;
 	VertexText.Add(strlen(Header) + strlen(GLSLVertexShader) + 1);
 	strcpy(&VertexText(0),Header);
 	strcat(&VertexText(0),GLSLVertexShader);
 	TArray<ANSICHAR> FragmentText = ToAnsi(Fragment);
+	const ANSICHAR* Version = "#version 300 es\n";
+	if( Velocity && FragmentText.Num() > (INT)strlen(Version) && strncmp(&FragmentText(0),Version,strlen(Version)) == 0 )
+	{
+		const ANSICHAR* Define = "#define VELOCITY\n";
+		FragmentText.Insert(strlen(Version),strlen(Define));
+		appMemcpy(&FragmentText(strlen(Version)),Define,strlen(Define));
+	}
 
-	// FragColor, Reflection and Albedo. Only the world has targets for the last two, others drop them.
-	const UINT Outputs = 7;
+	// FragColor, Reflection, Albedo and Velocity. Only the world has targets for the last three, others drop them.
+	const UINT Outputs = 15;
 	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),&VertexText(0)),&FragmentText(0));
 	Hash = (Hash ^ Outputs) * 0x100000001B3ull;
 	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
@@ -126,7 +134,7 @@ UBOOL UMetalRenderDevice::ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait)
 
 	// glslang lays the loose uniforms out once for both stages, so either stage's list has all of them.
 	const FMetalShaderResult* Layout = MetalProgramLayout(Entry->Program);
-	static const ANSICHAR* Names[] = { "LocalToWorld", "NormalToWorld", "WorldToLightmap", "InstanceRange", "Wind", "AlphaRef", "Probe", "SampleCount" };
+	static const ANSICHAR* Names[] = { "LocalToWorld", "NormalToWorld", "WorldToLightmap", "InstanceRange", "Wind", "AlphaRef", "Probe", "SampleCount", "PrevLocalToWorld" };
 	for( INT Stage=0; Stage<MSS_Max; Stage++ )
 	{
 		Entry->UniformSize = Max(Entry->UniformSize,Layout->UniformSize[Stage]);
@@ -167,6 +175,11 @@ UBOOL FMetalRenderInterface::CompileMaterial(UMaterial* Material,FString* ErrorS
 	INT KeyNum = GLSLCompileMaterial(*this,Input,Material,State,Key,ErrorString,ErrorMaterial);
 	if( !KeyNum )
 		return 0;
+	// Programs carry the motion for the temporal scaler only while it is on, writing it cost the world a sixth.
+	UBOOL Velocity = RenDev->TemporalActive;
+	if( Key.Num() <= KeyNum )
+		Key.Add(KeyNum + 1 - Key.Num());
+	Key(KeyNum++) = Velocity ? 1 : 0;
 
 	// FNV-1a a word at a time, the bytewise CRC took a quarter of this function.
 	DWORD Hash = 2166136261u;
@@ -190,7 +203,7 @@ UBOOL FMetalRenderInterface::CompileMaterial(UMaterial* Material,FString* ErrorS
 	}
 
 	FString Fragment = GLSLFragmentSource(*this,Input,Material,State);
-	FMetalProgramEntry* Entry = RenDev->BuildProgram(Key,KeyNum,CurrentState->Instanced,Fragment,Material);
+	FMetalProgramEntry* Entry = RenDev->BuildProgram(Key,KeyNum,CurrentState->Instanced,Velocity,Fragment,Material);
 	Entry->NextSameHash = Same ? *Same : NULL;
 	RenDev->Programs.Set(Hash,Entry);
 	State.Program = Entry;

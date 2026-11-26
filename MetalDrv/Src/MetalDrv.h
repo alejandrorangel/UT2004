@@ -121,6 +121,7 @@ enum EMetalUniform
 	MU_AlphaRef,
 	MU_Probe,
 	MU_SampleCount,
+	MU_PrevLocalToWorld,
 	MU_Matrix0,
 	MU_Constant0 = MU_Matrix0 + GLSL_MAX_MATRICES,
 	MU_Max = MU_Constant0 + GLSL_MAX_CONSTANTS
@@ -215,6 +216,10 @@ public:
 	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
 						ViewFogColor;
 	FGLSLView			View;
+	// Objects' transforms this frame and the last, by vertex stream and section, for the motion the temporal
+	// scaler follows. A mesh several objects share keeps one per object, told apart by where they are.
+	TMap<QWORD,TArray<FMatrix> >	Transforms,
+									PrevTransforms;
 	FMatrix				ProbeLocalToWorld;	// The last probe looked up, as an object's sections share it.
 	FGLSLView::FProbe	LastProbe;
 	UBOOL				ProbeValid;
@@ -334,7 +339,9 @@ struct FMetalWorld
 					*MultisampleColor,
 					*MultisampleDepth,
 					*Extra[MET_Max],			// What the env maps added and how reflective, and the colour before lighting.
-					*MultisampleExtra[MET_Max];
+					*MultisampleExtra[MET_Max],
+					*Velocity,					// How far each surface moved on screen, for the temporal scaler. NULL without it.
+					*MultisampleVelocity;
 	INT				Width,
 					Height,
 					Samples;
@@ -407,7 +414,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	FGLSLFog							Fog;
 	FMetalTexture						*ShadowAtlas,			// Distance maps of static lights, as fractions of their radius.
 										*SunShadow;				// Where the sun's shadow begins along its axis, world anchored and wrapping.
-	FMatrix								PrevWorldToCamera;
+	FMatrix								PrevWorldToCamera,
+										PrevWorldToScreen;
 	FPlane								PrevProj;
 	UBOOL								PrevViewValid,
 										FrameViewValid,
@@ -437,12 +445,12 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	// A copy of the stream in which vertices at one position share the sum of their normals, for light beams.
 	FMetalBuffer* SmoothStream(FVertexStream* Source);
 	// Starts building the program of a material whose key was new.
-	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment,UMaterial* Material);
+	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,UBOOL Velocity,const FString& Fragment,UMaterial* Material);
 	// Without Wait an unfinished program returns 0 and its draws are skipped.
 	UBOOL ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait);
 	// With Direct the program also gets the variant that draws into the drawable.
 	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Name,const ANSICHAR* Fragment,UBOOL Direct = 0);
-	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra);
+	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra,UBOOL Velocity);
 	void DestroyWorld();
 	// Puts the world into the drawable through the passes the settings and the view allow, see GLSLPostProcess.cpp.
 	void PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FGLSLFogLights* FogLights,const FPlane* Blasts);

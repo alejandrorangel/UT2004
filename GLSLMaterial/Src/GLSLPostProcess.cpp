@@ -613,11 +613,14 @@ const ANSICHAR* GLSLResolveFragmentShader =
 	"	FragColor = vec4(mix(C, clamp(texture(History, UV0).rgb, Lo, Hi), W), 1.0);\n"
 	"}\n";
 
-// For a temporal upscaler: where each pixel of the world was the frame before, in its pixels, from the
-// depth and the camera's move alone. What moves on its own is taken as standing still. The weapon stays
-// in place on the screen, and the sky only turns with the camera.
+// For a temporal upscaler: where each pixel of the world was the frame before, in its pixels. Surfaces
+// that wrote their own motion into Velocity, as objects that move or turn do, are followed with it, others
+// by the depth and the camera's move. The weapon stays in place on the screen, and the sky only turns with
+// the camera, the sky zone drawn behind the level wrote a view of its own.
 const ANSICHAR* GLSLMotionFragmentShader =
 	POST_COMMON
+	"uniform sampler2D Velocity;\n"
+	"uniform float HasVelocity;\n"
 	"uniform mat4 Reproject;\n"
 	"uniform vec4 PrevProj;\n"
 	"void main()\n"
@@ -632,7 +635,10 @@ const ANSICHAR* GLSLMotionFragmentShader =
 	"		FragColor = vec4(0.0);\n"
 	"		return;\n"
 	"	}\n"
-	"	FragColor = vec4((Prev.xy / (Prev.z * PrevProj.xy) * 0.5 + 0.5 - UV0) * Size, 0.0, 1.0);\n"
+	// The resolve averaged the samples, along an edge only some of them may have written.
+	"	vec4 V = HasVelocity > 0.0 && D < 1.0 ? texelFetch(Velocity, P, 0) : vec4(0.0);\n"
+	"	vec2 Camera = (Prev.xy / (Prev.z * PrevProj.xy) * 0.5 + 0.5 - UV0) * Size;\n"
+	"	FragColor = vec4(V.w > 0.0 ? mix(Camera, V.xy / V.w * Size, min(V.w * 2.0, 1.0)) : Camera, 0.0, 1.0);\n"
 	"}\n";
 
 // The occlusion history is kept wherever the depth stored beside it in B still matches. Limiting it to the current neighbourhood would discard a thin shadow that only
