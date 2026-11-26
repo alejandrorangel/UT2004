@@ -1,0 +1,16 @@
+set(VCPKG_TARGET_ARCHITECTURE arm64)
+set(VCPKG_CRT_LINKAGE dynamic)
+set(VCPKG_LIBRARY_LINKAGE static)
+set(VCPKG_CMAKE_SYSTEM_NAME Darwin)
+set(VCPKG_OSX_ARCHITECTURES arm64)
+set(VCPKG_OSX_DEPLOYMENT_TARGET 14.0)
+set(VCPKG_BUILD_TYPE release)
+# Several modules share one SDL instance, ALAudio loads OpenAL at runtime and SDL loads ANGLE's EGL.
+if(PORT MATCHES "^(sdl3|openal-soft|angle)$")
+  set(VCPKG_LIBRARY_LINKAGE dynamic)
+endif()
+# vcpkg builds ANGLE without program binaries, which the shader cache of OpenGLDrv loads.
+if(PORT STREQUAL "angle")
+  set(VCPKG_CXX_FLAGS "-DANGLE_HAS_BINARY_LOADING")
+  set(VCPKG_C_FLAGS "")
+endif()

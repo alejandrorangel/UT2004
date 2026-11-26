@@ -6,7 +6,9 @@
 		* Created by Tim Sweeney
 =============================================================================*/
 
+#ifndef __APPLE__
 #include <malloc.h>
+#endif
 
 // Tags.
 enum {MEM_PreTag =0xf0ed1cee};

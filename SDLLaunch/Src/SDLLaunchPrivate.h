@@ -16,7 +16,9 @@ Revision history:
 #include <errno.h>
 #include <sys/stat.h>
 
+#ifndef __APPLE__
 #include <malloc.h>
+#endif
 
 #include <fcntl.h>
 #include "Engine.h"

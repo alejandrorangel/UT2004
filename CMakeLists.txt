@@ -16,8 +16,12 @@ elseif(EMSCRIPTEN)
   if(NOT UT_STATIC_LINK OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "The web build is a single wasm32 module: cmake --preset web")
   endif()
+elseif(APPLE)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    message(FATAL_ERROR "On Apple only arm64 macOS is supported: cmake --preset macos")
+  endif()
 elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|i.86|aarch64")
-  message(FATAL_ERROR "Only Windows, x86, x64 or arm64 Linux, arm64 Android and the web are supported: cmake --preset win32|win64|linux64|linux32|android-arm64|web")
+  message(FATAL_ERROR "Only Windows, x86, x64 or arm64 Linux, arm64 macOS, arm64 Android and the web are supported: cmake --preset win32|win64|linux64|linux32|macos|android-arm64|web")
 endif()
 
 # Each build runs from its own game folder, so architectures don't overwrite each other and runtime
@@ -101,14 +105,18 @@ if(MSVC)
     /NODEFAULTLIB:libci.lib /NODEFAULTLIB:libcd.lib /NODEFAULTLIB:libcmtd.lib /NODEFAULTLIB:msvcrtd.lib)
 else()
   # Modules are dlopen()ed by bare name, so they and the executables look next to themselves.
-  set(CMAKE_BUILD_RPATH "$ORIGIN")
+  if(APPLE)
+    set(CMAKE_BUILD_RPATH "@loader_path")
+  else()
+    set(CMAKE_BUILD_RPATH "$ORIGIN")
+  endif()
   # Packages store UTF-16, TCHAR must be 2 bytes like on Windows. Core supplies the wcs* functions,
   # and Clang would turn their loops back into calls to the C library's 4-byte wcslen.
   target_compile_options(ut_common INTERFACE
     -fshort-wchar -fno-builtin-wcslen -fsigned-char -fno-strict-aliasing -fno-delete-null-pointer-checks -w
     $<$<CXX_COMPILER_ID:GNU>:$<$<COMPILE_LANGUAGE:CXX>:-fpermissive>>
     # Like MSVC, template bodies that use classes declared later in the header are checked at instantiation.
-    $<$<CXX_COMPILER_ID:Clang>:$<$<COMPILE_LANGUAGE:CXX>:-fdelayed-template-parsing -Wno-register>>)
+    $<$<CXX_COMPILER_ID:Clang,AppleClang>:$<$<COMPILE_LANGUAGE:CXX>:-fdelayed-template-parsing -Wno-register>>)
   # The engine calls destructors explicitly and reuses the object (FArray in UArrayProperty::DestroyValue),
   # so the stores a destructor makes must not be optimized away. Newer Clang does the same optimization and accepts the flag.
   include(CheckCXXCompilerFlag)
@@ -130,7 +138,10 @@ else()
   endif()
   if(NOT ANDROID AND NOT EMSCRIPTEN)
     target_compile_options(ut_common INTERFACE $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>)
-    target_link_options(ut_common INTERFACE -Wl,-z,relro,-z,now)
+    # Mach-O binds lazily but has no RELRO, the dynamic loader of macOS protects its own tables.
+    if(NOT APPLE)
+      target_link_options(ut_common INTERFACE -Wl,-z,relro,-z,now)
+    endif()
   endif()
 endif()
 
@@ -153,7 +164,8 @@ function(ut_module name type)
       add_library(${name} SHARED ${A_SOURCES})
       # Every module exports GPackage, ELF would bind all of them to the first one loaded.
       target_compile_definitions(${name} PRIVATE ${up}_API= GPackage=GPackage${name})
-      set_target_properties(${name} PROPERTIES PREFIX "")
+      # The engine loads <Package>.so on every Unix, see DLLEXT.
+      set_target_properties(${name} PROPERTIES PREFIX "" SUFFIX ".so")
     endif()
   elseif(ANDROID)
     # SDLActivity loads the app as libmain.so and calls its SDL_main.
@@ -200,9 +212,14 @@ function(ut_module name type)
 endfunction()
 
 find_package(ZLIB REQUIRED)
-if(WIN32 OR ANDROID OR EMSCRIPTEN)
+if(WIN32 OR ANDROID OR EMSCRIPTEN OR APPLE)
   find_package(Vorbis CONFIG REQUIRED)
-  if(ANDROID)
+  if(APPLE)
+    find_package(OpenAL CONFIG REQUIRED)
+    # ANGLE on its Metal backend, SDL loads its libEGL.dylib.
+    find_package(unofficial-angle CONFIG REQUIRED)
+    set(GLES_TARGET unofficial::angle::libGLESv2)
+  elseif(ANDROID)
     find_package(OpenAL CONFIG REQUIRED)
     find_library(GLES_TARGET GLESv3 REQUIRED)
     find_package(LibLZMA REQUIRED)
@@ -368,7 +385,7 @@ if(TARGET UCC)
   include(InstallRequiredSystemLibraries)
   install(DIRECTORY System Help KarmaData Web Foliage DESTINATION .)
   install(DIRECTORY ${UT_SYSTEM_DIR}/ DESTINATION System USE_SOURCE_PERMISSIONS
-    FILES_MATCHING PATTERN "*.exe" PATTERN "*.dll" PATTERN "*.so" PATTERN "*.so.*" PATTERN "*-bin"
+    FILES_MATCHING PATTERN "*.exe" PATTERN "*.dll" PATTERN "*.so" PATTERN "*.so.*" PATTERN "*.dylib" PATTERN "*-bin"
     PATTERN "ut_tests*" EXCLUDE)
   install(DIRECTORY Scripts/ DESTINATION System)
   install(CODE [[
@@ -379,7 +396,7 @@ if(TARGET UCC)
     file(WRITE "${ini}" "${text}")
   ]])
   install(FILES README.md NOTICE.md LICENSE DESTINATION .)
-  if(NOT WIN32)
+  if(NOT WIN32 AND NOT APPLE)
     install(PROGRAMS Linux/install.sh DESTINATION .)
     install(FILES Android/app/src/main/res/mipmap-mdpi/ic_launcher.png DESTINATION . RENAME ut2004.png)
   endif()

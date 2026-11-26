@@ -52,7 +52,7 @@ UBOOL APawn::ReachedDesiredRotation()
 	unguardSlow;
 }
 
-inline UBOOL APawn::ShouldTrace(AActor *SourceActor, DWORD TraceFlags)
+UBOOL APawn::ShouldTrace(AActor *SourceActor, DWORD TraceFlags)
 {
 	// Skip actors without bShadowCast when raytracing for shadows.
 	if( !this->bShadowCast && (TraceFlags & TRACE_ShadowCast) )

@@ -48,6 +48,9 @@ typedef ALenum (*EAXGet)(const GUID*, ALuint, ALuint, ALvoid*, ALuint);
 // The Windows build copies OpenAL Soft into System/, where it is found before a system-wide OpenAL.
 #ifdef WIN32
 #define AL_DLL TEXT("OpenAL32.dll")
+#elif __APPLE__
+// Copied into System/ by the build, found through the executable's @loader_path rpath.
+#define AL_DLL TEXT("libopenal.1.dylib")
 #elif __ANDROID__
 // Packaged in the APK next to libmain.so, without a version suffix.
 #define AL_DLL TEXT("libopenal.so")

@@ -42,6 +42,20 @@
       }
     },
     {
+      "name": "macos",
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/build/macos",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "arm64-osx",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/triplets",
+        "VCPKG_OVERLAY_PORTS": "${sourceDir}/ports;${sourceDir}/ports-macos",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0"
+      },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" }
+    },
+    {
       "name": "android-arm64",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/android-arm64",
@@ -109,6 +123,16 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "macos-debug",
+      "configurePreset": "macos",
+      "configuration": "Debug"
+    },
+    {
+      "name": "macos-release",
+      "configurePreset": "macos",
+      "configuration": "Release"
+    },
     {
       "name": "win32-debug",
       "configurePreset": "win32",

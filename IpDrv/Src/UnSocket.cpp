@@ -375,7 +375,8 @@ UBOOL SetSocketLinger( INT Socket )
 
 UBOOL SetSocketRecvErr( INT Socket )
 {
-#ifdef LINUX
+// macOS has no IP_RECVERR, ICMP errors only reach connected sockets there.
+#if defined(LINUX) && !defined(__APPLE__)
 	int on = 1;
 	return setsockopt(Socket, SOL_IP, IP_RECVERR, &on, sizeof (on)) == 0;
 #else

@@ -6,14 +6,15 @@
     { "name": "openal-soft", "platform": "!emscripten" },
     "bullet3",
     "libsquish",
-    { "name": "speex", "platform": "windows | android | emscripten" },
-    { "name": "speexdsp", "platform": "windows | android | emscripten" },
+    { "name": "speex", "platform": "windows | android | emscripten | osx" },
+    { "name": "speexdsp", "platform": "windows | android | emscripten | osx" },
     { "name": "liblzma", "platform": "android" },
     { "name": "angle", "platform": "windows" },
-    { "name": "libdatachannel", "default-features": false, "features": ["ws"], "platform": "windows | android" },
-    { "name": "nlohmann-json", "platform": "windows | android | emscripten" },
-    { "name": "curl", "platform": "windows | android" },
-    { "name": "gtest", "platform": "windows" }
+    { "name": "angle", "features": ["metal"], "platform": "osx" },
+    { "name": "libdatachannel", "default-features": false, "features": ["ws"], "platform": "windows | android | osx" },
+    { "name": "nlohmann-json", "platform": "windows | android | emscripten | osx" },
+    { "name": "curl", "platform": "windows | android | osx" },
+    { "name": "gtest", "platform": "windows | osx" }
   ],
   "overrides": [
     { "name": "libdatachannel", "version": "0.24.7" },

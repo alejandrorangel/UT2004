@@ -496,8 +496,13 @@ UBOOL UOpenGLRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Fu
 		return 0;
 	}
 
-	// On Windows this makes SDL use ANGLE's EGL instead of a native ES context from the driver.
+	// On Windows and macOS this makes SDL use ANGLE's EGL instead of a native ES or desktop context.
 	SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER,"1");
+#ifdef __APPLE__
+	// vcpkg's ANGLE names its libraries apart from the libEGL.dylib and libGLESv2.dylib SDL looks for.
+	SDL_SetHint(SDL_HINT_EGL_LIBRARY,"liblibEGL_angle.dylib");
+	SDL_SetHint(SDL_HINT_OPENGL_LIBRARY,"liblibGLESv2_angle.dylib");
+#endif
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);

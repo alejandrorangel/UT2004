@@ -38,6 +38,10 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#ifdef __APPLE__
+// getentropy
+#include <sys/random.h>
+#endif
 
 #if __FILE_NOCASE
 #include <dirent.h>
@@ -1601,17 +1605,31 @@ void appLaunchURL( const TCHAR* URL, const TCHAR* Parms, FString* Error )
 	// HandleChild reaps the process.
 	char Url[PATH_MAX];
 	appToAnsi( URL, Url, sizeof(Url) );
+#ifdef __APPLE__
+	char Opener[] = "open";
+#else
 	char Opener[] = "xdg-open";
+#endif
 	char* Argv[] = { Opener, Url, NULL };
 	// The browser outlives the game, it must not keep its sockets, log and audio device open.
 	posix_spawn_file_actions_t Actions;
 	posix_spawn_file_actions_init( &Actions );
+	posix_spawnattr_t Attr;
+	posix_spawnattr_init( &Attr );
+#ifdef __APPLE__
+	// macOS has no closefrom action, it closes every descriptor not inherited explicitly instead.
+	posix_spawnattr_setflags( &Attr, POSIX_SPAWN_CLOEXEC_DEFAULT );
+	for( int Fd=0; Fd<3; Fd++ )
+		posix_spawn_file_actions_addinherit_np( &Actions, Fd );
+#else
 	posix_spawn_file_actions_addclosefrom_np( &Actions, 3 );
+#endif
 	pid_t Pid;
-	UBOOL Failed = posix_spawnp( &Pid, Opener, &Actions, NULL, Argv, environ ) != 0;
+	UBOOL Failed = posix_spawnp( &Pid, Opener, &Actions, &Attr, Argv, environ ) != 0;
+	posix_spawnattr_destroy( &Attr );
 	posix_spawn_file_actions_destroy( &Actions );
 	if( Failed )
-		debugf( NAME_Warning, TEXT("Couldn't run xdg-open for %s"), URL );
+		debugf( NAME_Warning, TEXT("Couldn't run %s for %s"), appFromAnsi(Opener), URL );
 	if( Error )
 		*Error = Failed ? LocalizeError(TEXT("UrlFailed"),TEXT("Core")) : TEXT("");
 #endif
@@ -1785,6 +1803,9 @@ void appPlatformPreInit()
     #elif __EMSCRIPTEN__
         GRunningOS = OS_LINUX_X86_64;
         appSprintf(GMachineOS, TEXT("Web"));
+    #elif __APPLE__
+        GRunningOS = OS_LINUX_X86_64;
+        appSprintf(GMachineOS, TEXT("arm64 macOS"));
     #elif defined __aarch64__
         GRunningOS = OS_LINUX_X86_64;
         appSprintf(GMachineOS, TEXT("arm64 Linux"));
