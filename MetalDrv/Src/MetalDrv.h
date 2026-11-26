@@ -280,11 +280,12 @@ private:
 // A post processing program and what its translation named, see GLSLPostProcess.cpp.
 struct FMetalPostProgram
 {
+	const ANSICHAR*	Name;		// The pass, in GPU captures and traces.
 	FMetalProgram*	Program;	// Writes bottom up, for the textures between the passes.
 	FMetalProgram*	Direct;		// Writes top down, for the passes that end in the drawable. NULL for the others.
 	TArray<BYTE>	Uniforms;	// The same layout in both.
 
-	FMetalPostProgram() : Program(NULL), Direct(NULL) {}
+	FMetalPostProgram() : Name(""), Program(NULL), Direct(NULL) {}
 	// Copies Size bytes into the uniform called Name, when the program has one.
 	void Set(const ANSICHAR* Name,const void* Data,INT Size);
 	void Set(const ANSICHAR* Name,FLOAT Value) { Set(Name,&Value,sizeof(Value)); }
@@ -356,7 +357,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 							SupportsUpscaling;
 	INT						DrawableWidth,
 							DrawableHeight;
-	DWORD					FrameCount;
+	DWORD					FrameCount,
+							CaptureFrame;	// The frame -metalcapture=N writes a GPU trace of, 0 for none.
 	FString					GpuName,
 							ShaderCacheDirectory;	// Absolute, empty without a cache.
 
@@ -416,11 +418,11 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	// A copy of the stream in which vertices at one position share the sum of their normals, for light beams.
 	FMetalBuffer* SmoothStream(FVertexStream* Source);
 	// Starts building the program of a material whose key was new.
-	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment);
+	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment,UMaterial* Material);
 	// Without Wait an unfinished program returns 0 and its draws are skipped.
 	UBOOL ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait);
 	// With Direct the program also gets the variant that draws into the drawable.
-	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment,UBOOL Direct = 0);
+	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Name,const ANSICHAR* Fragment,UBOOL Direct = 0);
 	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra);
 	void DestroyWorld();
 	// Puts the world into the drawable through the passes the settings and the view allow, see GLSLPostProcess.cpp.

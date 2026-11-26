@@ -105,6 +105,7 @@ UBOOL FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverl
 		Target.Color[0]		= S->RenderTarget->Texture;
 		Target.Depth		= S->RenderTarget->Depth;
 		MetalSetTarget(RenDev->Backend,&Target);
+		MetalSetPassName(RenDev->Backend,"Render target");
 		Rect[0] = S->ViewportX;
 		Rect[1] = S->ViewportY;
 		Rect[2] = S->ViewportWidth;
@@ -120,6 +121,7 @@ UBOOL FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverl
 		Target.NumColors	= 1;
 		Target.Color[0]		= Overlay.Texture;
 		MetalSetTarget(RenDev->Backend,&Target);
+		MetalSetPassName(RenDev->Backend,"Labels in the world");
 		if( !OverlayUsed )
 		{
 			INT Full[4] = { 0, 0, MainWidth, MainHeight };
@@ -140,6 +142,7 @@ UBOOL FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverl
 		Target.Depth		= World.Samples ? World.MultisampleDepth : World.Depth;
 		Target.DepthResolve	= World.Samples ? World.Depth : NULL;
 		MetalSetTarget(RenDev->Backend,&Target);
+		MetalSetPassName(RenDev->Backend,ViewModel ? "Weapon" : "World");
 		MainWidth	= World.Width;
 		MainHeight	= World.Height;
 	}
@@ -147,6 +150,7 @@ UBOOL FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverl
 	{
 		MetalSetTarget(RenDev->Backend,NULL);
 		BottomUp = 0;
+		MetalSetPassName(RenDev->Backend,"HUD and menus");
 	}
 	INT	SW = Max(Viewport->SizeX,1), SH = Max(Viewport->SizeY,1),
 		X0 = S->ViewportX * MainWidth / SW,

@@ -44,6 +44,8 @@ The x86 presets are not built in CI.
 
 On macOS the ANGLE port comes from `ports-macos/`, since the manifest's baseline predates its Metal backend. `MetalDrv` is a native Metal render device next to `OpenGLDrv`, picked with `RenderDevice=MetalDrv.MetalRenderDevice` under `[Engine.Engine]`. It is not finished: it presents frames but draws nothing yet.
 
+MetalDrv names its passes, encoders and pipelines for Xcode and Instruments. Started with `MTL_CAPTURE_ENABLED=1` in its environment, the console command `metalcapture`, or `-metalcapture=N` on the command line for frame N, writes a GPU trace next to the screenshots, which Xcode opens. Instruments' Metal System Trace needs nothing: `xcrun xctrace record --template 'Metal System Trace' --launch -- ./ut2004-bin`.
+
 The output lands in `build/<preset>/System/`. The Android build writes `build/android-arm64/UT2004.apk` and the web build writes `build/web/`.
 
 ### Checks and releases

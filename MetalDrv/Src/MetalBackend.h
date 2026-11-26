@@ -44,6 +44,13 @@ void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,boo
 void MetalEndFrame(FMetalBackend* B);
 // Blocks until the GPU finished all committed work, before resources go away.
 void MetalWaitIdle(FMetalBackend* B);
+// Names what the following passes draw, for Xcode's GPU capture and Instruments: the render pass that
+// opens gets it as its label, a pass already open marks the change with a debug group.
+void MetalSetPassName(FMetalBackend* B,const char* Name);
+// Writes the next frame as a GPU trace Xcode opens, to Path ending in .gputrace. Error receives why not.
+// Metal only writes them when the game was started with MTL_CAPTURE_ENABLED=1 in its environment.
+bool MetalCaptureFrame(FMetalBackend* B,const char* Path,char* Error,int ErrorSize);
+
 // Keeps a copy of the next frame's drawable, which MetalEndFrame waits for.
 void MetalRequestCapture(FMetalBackend* B);
 // The copy, BGRA rows top down, false when there is none.
@@ -112,6 +119,8 @@ const FMetalShaderResult* MetalProgramLayout(FMetalProgram* Program);
 const char* MetalProgramError(FMetalProgram* Program);
 // May be called while the program is still built.
 void MetalReleaseProgram(FMetalProgram* Program);
+// What the program's pipeline states are called in GPU captures and traces.
+void MetalSetProgramLabel(FMetalProgram* Program,const char* Label);
 
 enum EMetalVertexFormat
 {

@@ -36,7 +36,7 @@ static QWORD HashText(QWORD Hash,const ANSICHAR* Text)
 	return Hash;
 }
 
-FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment)
+FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment,UMaterial* Material)
 {
 	guard(UMetalRenderDevice::BuildProgram);
 
@@ -62,20 +62,25 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 	Hash = (Hash ^ Outputs) * 0x100000001B3ull;
 	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
 	Entry->Program = MetalStartProgram(Backend,&VertexText(0),&FragmentText(0),AttributeNames,MA_Max,Outputs,false,File.Len() ? appToAnsi(*File) : NULL);
+	// Materials that share a program are named by the first that needed it.
+	MetalSetProgramLabel(Entry->Program,appToAnsi(*FString::Printf(TEXT("%s%s"),Material ? Material->GetPathName() : TEXT("None"),Instanced ? TEXT(" (instanced)") : TEXT(""))));
 	return Entry;
 
 	unguard;
 }
 
-void UMetalRenderDevice::StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment,UBOOL Direct)
+void UMetalRenderDevice::StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Name,const ANSICHAR* Fragment,UBOOL Direct)
 {
+	Program.Name = Name;
 	for( INT Flip=1; Flip>=(Direct ? 0 : 1); Flip-- )
 	{
 		QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),GLSLFullscreenVertexShader),Fragment);
 		Hash = (Hash ^ (Flip ? 'F' : 'D')) * 0x100000001B3ull;
 		FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
 		// Metal stores what it draws top down, flipping the output keeps the textures between passes bottom up like GL's.
-		(Flip ? Program.Program : Program.Direct) = MetalStartProgram(Backend,GLSLFullscreenVertexShader,Fragment,NULL,0,1,Flip != 0,File.Len() ? appToAnsi(*File) : NULL);
+		FMetalProgram*& Out = Flip ? Program.Program : Program.Direct;
+		Out = MetalStartProgram(Backend,GLSLFullscreenVertexShader,Fragment,NULL,0,1,Flip != 0,File.Len() ? appToAnsi(*File) : NULL);
+		MetalSetProgramLabel(Out,Name);
 	}
 }
 
@@ -175,7 +180,7 @@ UBOOL FMetalRenderInterface::CompileMaterial(UMaterial* Material,FString* ErrorS
 	}
 
 	FString Fragment = GLSLFragmentSource(*this,Input,Material,State);
-	FMetalProgramEntry* Entry = RenDev->BuildProgram(Key,KeyNum,CurrentState->Instanced,Fragment);
+	FMetalProgramEntry* Entry = RenDev->BuildProgram(Key,KeyNum,CurrentState->Instanced,Fragment,Material);
 	Entry->NextSameHash = Same ? *Same : NULL;
 	RenDev->Programs.Set(Hash,Entry);
 	State.Program = Entry;

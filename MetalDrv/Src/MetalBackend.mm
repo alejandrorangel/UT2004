@@ -35,6 +35,7 @@ struct FMetalProgramState
 	id<MTLFunction>			Vertex,
 							Fragment;
 	unsigned				Attributes = 0;	// Bit per attribute the vertex function reads.
+	std::string				Label;
 	FMetalShaderResult		Layout;
 	char					Error[4096] = "";
 };
@@ -109,12 +110,20 @@ struct FMetalBackend
 	id<MTLFXSpatialScaler>		Scaler = nil;
 	FMetalTexture				Upscaled = {};
 
+	std::string					PassName,		// What the next pass draws, see MetalSetPassName.
+								GroupName;		// The debug group open in the encoder, empty for none.
+	std::string					CapturePath;	// Where the next frame's GPU trace goes, empty for none.
+	bool						Capturing = false;
+
 	bool						CaptureRequested = false,
 								Captured = false;
 	id<MTLBuffer>				Capture = nil;
 	int							CaptureWidth = 0,
 								CaptureHeight = 0;
 	std::string					CacheDirectory;
+	// Pipeline states of former runs, each in a file of its own. Metal fails to save one it read and added to,
+	// so this run's new states go into Archive, which is saved to a new file.
+	NSMutableArray<id<MTLBinaryArchive>>*	Archives = nil;
 	id<MTLBinaryArchive>		Archive = nil;
 	bool						ArchiveChanged = false;
 };
@@ -244,12 +253,49 @@ bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 	Ring.Current	= 0;
 	Ring.Used		= 0;
 
+	// The capture starts before the frame's first command.
+	if( B->CapturePath.size() )
+	{
+		MTLCaptureDescriptor* Capture = [MTLCaptureDescriptor new];
+		Capture.captureObject	= B->Queue;
+		Capture.destination		= MTLCaptureDestinationGPUTraceDocument;
+		Capture.outputURL		= [NSURL fileURLWithPath:[NSString stringWithUTF8String:B->CapturePath.c_str()]];
+		NSError* Failure = nil;
+		B->Capturing = [[MTLCaptureManager sharedCaptureManager] startCaptureWithDescriptor:Capture error:&Failure];
+		if( !B->Capturing )
+			NSLog(@"MetalDrv: GPU capture failed: %@",Failure.localizedDescription);
+		B->CapturePath.clear();
+	}
 	B->Commands = [B->Queue commandBuffer];
+	B->Commands.label = [NSString stringWithFormat:@"UT2004 frame %u",B->Frame];
 	dispatch_semaphore_t Slots = B->FrameSlots;
 	[B->Commands addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(Slots); }];
 	*Width = W;
 	*Height = H;
 	return true;
+}
+
+static void EndEncoder(FMetalBackend* B)
+{
+	if( !B->Encoder )
+		return;
+	if( B->GroupName.size() )
+		[B->Encoder popDebugGroup];
+	B->GroupName.clear();
+	[B->Encoder endEncoding];
+	B->Encoder = nil;
+}
+
+void MetalSetPassName(FMetalBackend* B,const char* Name)
+{
+	B->PassName = Name ? Name : "";
+	if( !B->Encoder || B->PassName == B->GroupName )
+		return;
+	if( B->GroupName.size() )
+		[B->Encoder popDebugGroup];
+	B->GroupName = B->PassName;
+	if( B->GroupName.size() )
+		[B->Encoder pushDebugGroup:[NSString stringWithUTF8String:B->GroupName.c_str()]];
 }
 
 static MTLPixelFormat PixelFormat(int Format);
@@ -264,8 +310,7 @@ void MetalSetTarget(FMetalBackend* B,const FMetalTarget* Target)
 		return;
 	if( B->Encoder )
 	{
-		[B->Encoder endEncoding];
-		B->Encoder = nil;
+		EndEncoder(B);
 	}
 	B->Target			= New;
 	B->TargetIsDrawable	= IsDrawable;
@@ -336,6 +381,11 @@ static void BeginPass(FMetalBackend* B)
 		}
 	}
 	B->Encoder = [B->Commands renderCommandEncoderWithDescriptor:Pass];
+	if( B->PassName.size() )
+		B->Encoder.label = [NSString stringWithUTF8String:B->PassName.c_str()];
+	B->GroupName = B->PassName;
+	if( B->GroupName.size() )
+		[B->Encoder pushDebugGroup:B->Encoder.label];
 	[B->Encoder setFrontFacingWinding:MTLWindingCounterClockwise];
 	B->ClearColor = B->ClearDepth = false;
 }
@@ -406,8 +456,7 @@ void MetalEndFrame(FMetalBackend* B)
 	// A frame that never drew into the drawable still has to clear it.
 	MetalSetTarget(B,nullptr);
 	BeginPass(B);
-	[B->Encoder endEncoding];
-	B->Encoder = nil;
+	EndEncoder(B);
 	bool Capturing = B->CaptureRequested && !B->Layer.framebufferOnly;
 	if( Capturing )
 	{
@@ -425,6 +474,11 @@ void MetalEndFrame(FMetalBackend* B)
 	id<MTLCommandBuffer> Commands = B->Commands;
 	[Commands presentDrawable:B->Drawable];
 	[Commands commit];
+	if( B->Capturing )
+	{
+		[[MTLCaptureManager sharedCaptureManager] stopCapture];
+		B->Capturing = false;
+	}
 	B->Commands = nil;
 	B->Drawable = nil;
 	if( Capturing )
@@ -435,6 +489,18 @@ void MetalEndFrame(FMetalBackend* B)
 		// Only the captured frame pays for a drawable the CPU can read.
 		B->Layer.framebufferOnly = YES;
 	}
+}
+
+bool MetalCaptureFrame(FMetalBackend* B,const char* Path,char* Error,int ErrorSize)
+{
+	if( ![[MTLCaptureManager sharedCaptureManager] supportsDestination:MTLCaptureDestinationGPUTraceDocument] )
+	{
+		// Metal reads it as it loads, before the game runs.
+		snprintf(Error,ErrorSize,"Metal writes GPU traces only for a game started with MTL_CAPTURE_ENABLED=1 in its environment");
+		return false;
+	}
+	B->CapturePath = Path;
+	return true;
 }
 
 void MetalRequestCapture(FMetalBackend* B)
@@ -594,17 +660,25 @@ void MetalSetCacheDirectory(FMetalBackend* B,const char* Directory)
 	{
 		B->CacheDirectory = Directory;
 		MakeDirectories(B->CacheDirectory);
-		NSURL* URL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(B->CacheDirectory + "/Pipelines.metalarchive").c_str()]];
-		MTLBinaryArchiveDescriptor* Desc = [MTLBinaryArchiveDescriptor new];
-		Desc.url = [[NSFileManager defaultManager] fileExistsAtPath:URL.path] ? URL : nil;
-		NSError* Failure = nil;
-		B->Archive = [B->Device newBinaryArchiveWithDescriptor:Desc error:&Failure];
-		// Another OS or GPU wrote it, start over.
-		if( !B->Archive && Desc.url )
+		NSString*		Folder = [NSString stringWithUTF8String:B->CacheDirectory.c_str()];
+		NSFileManager*	Files = [NSFileManager defaultManager];
+		B->Archives = [NSMutableArray array];
+		for( NSString* Name in [Files contentsOfDirectoryAtPath:Folder error:nil] )
 		{
-			Desc.url = nil;
-			B->Archive = [B->Device newBinaryArchiveWithDescriptor:Desc error:&Failure];
+			if( ![Name hasPrefix:@"Pipelines"] || ![Name hasSuffix:@".metalarchive"] )
+				continue;
+			MTLBinaryArchiveDescriptor* Desc = [MTLBinaryArchiveDescriptor new];
+			Desc.url = [NSURL fileURLWithPath:[Folder stringByAppendingPathComponent:Name]];
+			NSError* Failure = nil;
+			id<MTLBinaryArchive> Archive = [B->Device newBinaryArchiveWithDescriptor:Desc error:&Failure];
+			if( Archive )
+				[B->Archives addObject:Archive];
+			else
+				// Another OS or GPU wrote it.
+				[Files removeItemAtURL:Desc.url error:nil];
 		}
+		NSError* Failure = nil;
+		B->Archive = [B->Device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&Failure];
 		B->ArchiveChanged = false;
 	}
 }
@@ -615,12 +689,15 @@ void MetalSaveCache(FMetalBackend* B)
 		return;
 	@autoreleasepool
 	{
-		NSURL* URL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(B->CacheDirectory + "/Pipelines.metalarchive").c_str()]];
+		NSString* Name = [NSString stringWithFormat:@"Pipelines-%@.metalarchive",[[NSUUID UUID] UUIDString]];
+		NSURL* URL = [NSURL fileURLWithPath:[[NSString stringWithUTF8String:B->CacheDirectory.c_str()] stringByAppendingPathComponent:Name]];
 		NSError* Failure = nil;
-		if( [B->Archive serializeToURL:URL error:&Failure] )
-			B->ArchiveChanged = false;
-		else
+		if( ![B->Archive serializeToURL:URL error:&Failure] )
 			NSLog(@"MetalDrv: saving the pipeline archive failed: %@",Failure.localizedDescription);
+		// Saved or not, it starts over, the next save would repeat what this one wrote.
+		[B->Archives addObject:B->Archive];
+		B->Archive = [B->Device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&Failure];
+		B->ArchiveChanged = false;
 	}
 }
 
@@ -777,6 +854,12 @@ void MetalReleaseProgram(FMetalProgram* Program)
 	delete Program;
 }
 
+void MetalSetProgramLabel(FMetalProgram* Program,const char* Label)
+{
+	// Read when a pipeline is made, which waits for the build to finish.
+	Program->S->Label = Label ? Label : "";
+}
+
 static MTLVertexFormat VertexFormat(int Format)
 {
 	switch( Format )
@@ -899,15 +982,27 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 		}
 		Desc.depthAttachmentPixelFormat	= Key.Formats.Depth;
 		Desc.rasterSampleCount			= Key.Formats.Samples > 0 ? Key.Formats.Samples : 1;
-		// A state a former run compiled comes out of the archive.
-		if( B->Archive )
-			Desc.binaryArchives = @[B->Archive];
+		if( D->Program->S->Label.size() )
+			Desc.label = [NSString stringWithUTF8String:D->Program->S->Label.c_str()];
+
+		// A state a former run compiled comes out of its archive. Only one none of them has is added to this run's,
+		// adding does not look into the others and every run would save everything again.
 		NSError* Failure = nil;
-		id<MTLRenderPipelineState> State = [B->Device newRenderPipelineStateWithDescriptor:Desc error:&Failure];
+		id<MTLRenderPipelineState> State = nil;
+		if( B->Archives.count )
+		{
+			Desc.binaryArchives = B->Archives;
+			State = [B->Device newRenderPipelineStateWithDescriptor:Desc options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+		}
 		if( !State )
-			NSLog(@"MetalDrv: pipeline failed: %@",Failure.localizedDescription);
-		else if( B->Archive && [B->Archive addRenderPipelineFunctionsWithDescriptor:Desc error:&Failure] )
-			B->ArchiveChanged = true;
+		{
+			Desc.binaryArchives = nil;
+			State = [B->Device newRenderPipelineStateWithDescriptor:Desc error:&Failure];
+			if( !State )
+				NSLog(@"MetalDrv: pipeline failed: %@",Failure.localizedDescription);
+			else if( B->Archive && [B->Archive addRenderPipelineFunctionsWithDescriptor:Desc error:&Failure] )
+				B->ArchiveChanged = true;
+		}
 		B->Pipelines[Bytes] = State;
 		return State;
 	}
@@ -1033,13 +1128,14 @@ FMetalTexture* MetalUpscale(FMetalBackend* B,FMetalTexture* Input,int Width,int 
 	// The scaler encodes passes of its own.
 	if( B->Encoder )
 	{
-		[B->Encoder endEncoding];
-		B->Encoder = nil;
+		EndEncoder(B);
 	}
 	B->Scaler.colorTexture			= In;
 	B->Scaler.outputTexture			= B->Upscaled.Texture;
 	B->Scaler.inputContentWidth		= In.width;
 	B->Scaler.inputContentHeight	= In.height;
+	[B->Commands pushDebugGroup:@"MetalFX upscale"];
 	[B->Scaler encodeToCommandBuffer:B->Commands];
+	[B->Commands popDebugGroup];
 	return &B->Upscaled;
 }

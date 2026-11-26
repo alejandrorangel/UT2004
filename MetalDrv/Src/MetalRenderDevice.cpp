@@ -80,6 +80,9 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 	if( !Backend )
 	{
 		ANSICHAR Name[256] = "";
+		// -metalcapture=N writes a GPU trace of frame N, like the METALCAPTURE command. Both need MTL_CAPTURE_ENABLED=1.
+		CaptureFrame = 0;
+		Parse(appCmdLine(),TEXT("METALCAPTURE="),CaptureFrame);
 		Backend = MetalCreate((SDL_Window*)Viewport->GetWindow(),Name,sizeof(Name));
 		if( !Backend )
 		{
@@ -96,15 +99,15 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 			Base += PATH_SEPARATOR;
 		ShaderCacheDirectory = Base + TEXT("..") PATH_SEPARATOR TEXT("ShaderCache") PATH_SEPARATOR TEXT("Metal");
 		MetalSetCacheDirectory(Backend,appToAnsi(*ShaderCacheDirectory));
-		StartPostProgram(Composite,GLSLCompositeFragmentShader,1);
-		StartPostProgram(Occlusion,GLSLOcclusionFragmentShader);
-		StartPostProgram(OcclusionResolve,GLSLOcclusionResolveFragmentShader);
-		StartPostProgram(Indirect,GLSLIndirectFragmentShader);
-		StartPostProgram(Resolve,GLSLResolveFragmentShader);
-		StartPostProgram(Volumetric,GLSLVolumetricFragmentShader);
-		StartPostProgram(DepthOfFieldPass,GLSLDepthOfFieldFragmentShader,1);
-		StartPostProgram(OverlayPass,GLSLOverlayFragmentShader,1);
-		StartPostProgram(CopyPass,GLSLCopyFragmentShader,1);
+		StartPostProgram(Composite,"Composite",GLSLCompositeFragmentShader,1);
+		StartPostProgram(Occlusion,"Occlusion",GLSLOcclusionFragmentShader);
+		StartPostProgram(OcclusionResolve,"Occlusion history",GLSLOcclusionResolveFragmentShader);
+		StartPostProgram(Indirect,"Indirect light",GLSLIndirectFragmentShader);
+		StartPostProgram(Resolve,"History",GLSLResolveFragmentShader);
+		StartPostProgram(Volumetric,"Volumetric fog",GLSLVolumetricFragmentShader);
+		StartPostProgram(DepthOfFieldPass,"Depth of field",GLSLDepthOfFieldFragmentShader,1);
+		StartPostProgram(OverlayPass,"Overlay",GLSLOverlayFragmentShader,1);
+		StartPostProgram(CopyPass,"Copy",GLSLCopyFragmentShader,1);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -258,6 +261,26 @@ UBOOL UMetalRenderDevice::ResourceCached(QWORD CacheId)
 
 UBOOL UMetalRenderDevice::Exec(const TCHAR* Cmd,FOutputDevice& Ar)
 {
+	// METALCAPTURE writes the next frame as a GPU trace for Xcode, next to the screenshots.
+	if( ParseCommand(&Cmd,TEXT("METALCAPTURE")) )
+	{
+		if( !Backend )
+			return 1;
+		FString Base = GFileManager->CalcHomeDir();
+		if( Base.Right(1) != PATH_SEPARATOR )
+			Base += PATH_SEPARATOR;
+		FString Directory = Base + TEXT("..") PATH_SEPARATOR TEXT("ScreenShots");
+		GFileManager->MakeDirectory(*Directory,1);
+		INT Year, Month, DayOfWeek, Day, Hour, Min, Sec, MSec;
+		appSystemTime(Year,Month,DayOfWeek,Day,Hour,Min,Sec,MSec);
+		FString Path = Directory * FString::Printf(TEXT("UT2004-%04i%02i%02i-%02i%02i%02i.gputrace"),Year,Month,Day,Hour,Min,Sec);
+		ANSICHAR Error[512] = "";
+		if( MetalCaptureFrame(Backend,appToAnsi(*Path),Error,sizeof(Error)) )
+			Ar.Logf(TEXT("The next frame goes to %s"),*Path);
+		else
+			Ar.Logf(TEXT("No GPU trace: %s"),appFromAnsi(Error));
+		return 1;
+	}
 	return 0;
 }
 
@@ -267,6 +290,8 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 
 	INT Width = 0, Height = 0;
 	FrameBegun = Backend && MetalBeginFrame(Backend,&Width,&Height);
+	if( CaptureFrame && FrameCount + 1 == CaptureFrame )
+		Exec(TEXT("METALCAPTURE"),*GLog);
 	// A frame that draws no world, like a loading screen, leaves the previous view outdated.
 	PrevViewValid	= FrameViewValid;
 	FrameViewValid	= 0;
@@ -433,6 +458,7 @@ void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Targ
 	static FMetalDraw D;
 	appMemzero(&D,sizeof(D));
 	D.Program		= !Target && P.Direct ? P.Direct : P.Program;
+	MetalSetPassName(Backend,P.Name);
 	D.Primitive		= MP_Triangles;
 	D.Count			= 3;
 	D.Uniforms		= P.Uniforms.Num() ? &P.Uniforms(0) : NULL;
