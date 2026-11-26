@@ -83,6 +83,7 @@ jobs:
           - { name: win64, os: windows-2022, preset: win64, build: win64-release, test: true }
           - { name: linux64, os: ubuntu-22.04, preset: linux64, build: linux64-release, test: true }
           - { name: linux-arm64, os: ubuntu-22.04-arm, preset: linux64, build: linux64-release, test: true }
+          - { name: macos-arm64, os: macos-15, preset: macos, build: macos-release, test: true }
           - { name: web, os: ubuntu-24.04, preset: web, build: web-release }
           - { name: android, os: ubuntu-24.04, preset: android-arm64, build: android-arm64-release }
     runs-on: ${{ matrix.os }}
@@ -104,13 +105,16 @@ jobs:
       - name: Ninja
         if: matrix.name == 'web' || matrix.name == 'android'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Ninja
+        if: startsWith(matrix.name, 'macos')
+        run: brew install ninja
 
       - name: vcpkg cache
         if: "!startsWith(matrix.name, 'linux')"
         uses: actions/cache@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-${{ matrix.name }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**', 'ports/**') }}
+          key: vcpkg-${{ matrix.name }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**', 'ports/**', 'ports-macos/**') }}
           restore-keys: vcpkg-${{ matrix.name }}-
       - name: vcpkg
         if: "!startsWith(matrix.name, 'linux')"
@@ -197,6 +201,7 @@ jobs:
               # SDL 3 is not in the distributions yet, so the one built here goes along.
               cp -L /usr/local/lib/libSDL3.so.0 build/linux64/System/
               cpack --config build/linux64/CPackConfig.cmake -C Release -G TGZ -B out/pack -D CPACK_PACKAGE_FILE_NAME=$ARCHIVE ;;
+            macos*) cpack --config build/macos/CPackConfig.cmake -C Release -G TGZ -B out/pack -D CPACK_PACKAGE_FILE_NAME=$ARCHIVE ;;
             web) (cd build/web/site && zip -r ../../../out/$ARCHIVE.zip .) ;;
             android) cp build/android-arm64/UT2004.apk out/$ARCHIVE.apk ;;
           esac

@@ -4,8 +4,8 @@ An unofficial, non-commercial port of Unreal Tournament 2004 (build 3369) to mod
 
 ## What it is
 
-- Windows (x86, x64), Linux (x86, x64, arm64), Android (arm64) and the web (WebAssembly).
-- SDL3 for windows and input, OpenGL ES 3 for rendering (ANGLE on Windows, WebGL 2 on the web), OpenAL for sound, Bullet behind the Karma physics API.
+- Windows (x86, x64), Linux (x86, x64, arm64), macOS (arm64), Android (arm64) and the web (WebAssembly).
+- SDL3 for windows and input, OpenGL ES 3 for rendering (ANGLE on Windows, ANGLE on Metal on macOS, WebGL 2 on the web), OpenAL for sound, Bullet behind the Karma physics API.
 - Network compatible with retail build 3369. WebRTC transport next to UDP, so browsers can join and host.
 - No editor. The command line tools of `ucc` are kept.
 
@@ -27,19 +27,22 @@ On the first start the game asks for its content. It can download the full game 
 
 ## Build
 
-Third party libraries come from [vcpkg](https://github.com/microsoft/vcpkg) on Windows, Android and the web (`VCPKG_ROOT` must point to it), and from the system packages on Linux. Clone with `git submodule update --init`.
+Third party libraries come from [vcpkg](https://github.com/microsoft/vcpkg) on Windows, macOS, Android and the web (`VCPKG_ROOT` must point to it), and from the system packages on Linux. Clone with `git submodule update --init`.
 
 | Target | Needs | Configure | Build |
 |---|---|---|---|
 | Windows x64 | Visual Studio 2022 | `cmake --preset win64` | `cmake --build --preset win64-release` |
 | Windows x86 | Visual Studio 2022 | `cmake --preset win32` | `cmake --build --preset win32-release` |
 | Linux | GCC, Ninja, CMake 3.26, SDL 3.2 | `cmake --preset linux64` | `cmake --build --preset linux64-release` |
+| macOS arm64 | Xcode command line tools, Ninja, CMake 3.26 | `cmake --preset macos` | `cmake --build --preset macos-release` |
 | Android arm64 | JDK 17, SDK platform 36, NDK r28c | `cmake --preset android-arm64` | `cmake --build --preset android-arm64-release` |
 | Web | emsdk 7.0.0 | `cmake --preset web` | `cmake --build --preset web-release` |
 
 Linux packages on Debian and Ubuntu: `build-essential ninja-build pkg-config zlib1g-dev libvorbis-dev libopenal-dev libbullet-dev libbullet-extras-dev libgles-dev libsquish-dev libssl-dev libcurl4-openssl-dev nlohmann-json3-dev libspeexdsp-dev`, plus SDL 3.2 or newer.
 
 The x86 presets are not built in CI.
+
+On macOS the ANGLE port comes from `ports-macos/`, since the manifest's baseline predates its Metal backend. `MetalDrv` is a native Metal render device next to `OpenGLDrv`, picked with `RenderDevice=MetalDrv.MetalRenderDevice` under `[Engine.Engine]`. It is not finished: it presents frames but draws nothing yet.
 
 The output lands in `build/<preset>/System/`. The Android build writes `build/android-arm64/UT2004.apk` and the web build writes `build/web/`.
 
@@ -55,7 +58,7 @@ Online play needs UnrealScript packages identical to retail, so `Scripts/` holds
 
 ## Run
 
-Without an installer, start `UT2004.exe` (`ut2004-bin` on Linux) in the `System` folder of a release, or in `build/<preset>/System/` of your own build.
+Without an installer, start `UT2004.exe` (`ut2004-bin` on Linux and macOS) in the `System` folder of a release, or in `build/<preset>/System/` of your own build.
 
 A dedicated server is `UCC server DM-Rankin` (`ucc-bin` on Linux). It does not ask for content, so start the game once on that machine or add the `Paths=` lines of your content to its `UT2004.ini`.
 
@@ -66,7 +69,7 @@ The web page is served from any static host, for example `python -m http.server 
 | Platform | Settings, saves and `UT2004.log` |
 |---|---|
 | Windows | the `System` folder the game runs from, or `%LocalAppData%\UT2004\System` when that folder is read-only, as in an install for everyone |
-| Linux | `~/.ut2004/System/` (next to the binary with `-nohomedir`) |
+| Linux, macOS | `~/.ut2004/System/` (next to the binary with `-nohomedir`) |
 | Android | `Android/data/org.ut2004.game/files/UT2004/System/` |
 | Web | the browser's IndexedDB for the page |
 
