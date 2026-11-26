@@ -26,6 +26,7 @@ enum EViewportBlitFlags
 	BLIT_NoWindowFrame  = 0x0040, // Turn off the window frame.
 	BLIT_OpenGL			= 0x0080, // OpenGL rendering.
 	BLIT_HardwarePaint  = 0x0100, // Window should be repainted in hardware when drawn.
+	BLIT_Metal			= 0x0200, // Metal rendering, the window gets no GL context.
 
 	// Special.
 	BLIT_ParameterFlags	= BLIT_NoWindowChange, // Only parameters to ResizeViewport, not permanent flags.

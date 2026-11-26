@@ -714,7 +714,11 @@ static UEngine* InitEngine()
 		GConfig->SetString(TEXT("Engine.Engine"), TEXT("ViewportManager"), TEXT("SDLDrv.SDLClient"));
 	}
 	FString Renderer = GConfig->GetStr(TEXT("Engine.Engine"),TEXT("RenderDevice"),TEXT("System"));
-	if( Renderer!=TEXT("OpenGLDrv.OpenGLRenderDevice") && Renderer!=TEXT("Engine.NullRenderDevice") )
+	if( Renderer!=TEXT("OpenGLDrv.OpenGLRenderDevice") && Renderer!=TEXT("Engine.NullRenderDevice")
+#ifdef __APPLE__
+		&& Renderer!=TEXT("MetalDrv.MetalRenderDevice")
+#endif
+	)
 	{
 		debugf(TEXT("Forcing use of OpenGLDrv instead of %s."),*Renderer);
 		GConfig->SetString(TEXT("Engine.Engine"), TEXT("RenderDevice"), TEXT("OpenGLDrv.OpenGLRenderDevice"));

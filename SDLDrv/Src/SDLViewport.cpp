@@ -1506,7 +1506,7 @@ void USDLViewport::EndFullscreen()
 	guard(USDLViewport::EndFullscreen);
 	USDLClient* Client = GetOuterUSDLClient();
 	debugf(TEXT("EndFullscreen"));
-	if( RenDev && (BlitFlags & (BLIT_Direct3D|BLIT_OpenGL)) && !FullscreenOnly )
+	if( RenDev && (BlitFlags & (BLIT_Direct3D|BLIT_OpenGL|BLIT_Metal)) && !FullscreenOnly )
 	{
 		RenDev->SetRes( this, Client->WindowedViewportX, Client->WindowedViewportY, 0 );
 	}
@@ -1619,7 +1619,9 @@ UBOOL USDLViewport::ResizeViewport( DWORD NewBlitFlags, INT InNewX, INT InNewY, 
 	if( !Client->Window )
 	{
 		// Resizable from the start, since in a browser SDL follows the page's canvas size only for such a window.
-		Client->Window = SDL_CreateWindow( "", NewX, NewY, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN | (GIsEditor ? 0 : SDL_WINDOW_RESIZABLE) );
+		// A Metal device puts a CAMetalLayer on the window, which SDL only allows on a Metal window.
+		SDL_WindowFlags Api = (NewBlitFlags & BLIT_Metal) ? SDL_WINDOW_METAL : SDL_WINDOW_OPENGL;
+		Client->Window = SDL_CreateWindow( "", NewX, NewY, Api | SDL_WINDOW_HIDDEN | (GIsEditor ? 0 : SDL_WINDOW_RESIZABLE) );
 		if( !Client->Window )
 			appErrorf( TEXT("Couldn't create window: %s"), appFromAnsi(SDL_GetError()) );
 
