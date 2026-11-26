@@ -613,6 +613,28 @@ const ANSICHAR* GLSLResolveFragmentShader =
 	"	FragColor = vec4(mix(C, clamp(texture(History, UV0).rgb, Lo, Hi), W), 1.0);\n"
 	"}\n";
 
+// For a temporal upscaler: where each pixel of the world was the frame before, in its pixels, from the
+// depth and the camera's move alone. What moves on its own is taken as standing still. The weapon stays
+// in place on the screen, and the sky only turns with the camera.
+const ANSICHAR* GLSLMotionFragmentShader =
+	POST_COMMON
+	"uniform mat4 Reproject;\n"
+	"uniform vec4 PrevProj;\n"
+	"void main()\n"
+	"{\n"
+	"	ivec2 P = ivec2(gl_FragCoord.xy);\n"
+	"	vec2 Size = vec2(textureSize(Depth, 0));\n"
+	"	float D = DepthAt(P);\n"
+	"	vec2 UV0 = (vec2(P) + 0.5) / Size, NDC = UV0 * 2.0 - 1.0;\n"
+	"	vec4 Prev = Reproject * (D >= 1.0 ? vec4(NDC * Proj.xy, 1.0, 0.0) : vec4(PosAt(P), 1.0));\n"
+	"	if (D < Split || Prev.z <= 0.0)\n"
+	"	{\n"
+	"		FragColor = vec4(0.0);\n"
+	"		return;\n"
+	"	}\n"
+	"	FragColor = vec4((Prev.xy / (Prev.z * PrevProj.xy) * 0.5 + 0.5 - UV0) * Size, 0.0, 1.0);\n"
+	"}\n";
+
 // The occlusion history is kept wherever the depth stored beside it in B still matches. Limiting it to the current neighbourhood would discard a thin shadow that only
 // some of the frames hit. The weapon stays in place on the screen. A half size texel is centred half
 // a pixel past the pixel it was traced for.

@@ -722,6 +722,13 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	// D3D pixel centres sit on integer coordinates. The world is drawn upside down, see MetalDrv.h.
 	FLOAT Flip = BottomUp ? -1.f : 1.f;
 	Scene.ClipAdjust		= FPlane(Flip,0.f,1.f / Max(D.Viewport[2],1),-Flip / Max(D.Viewport[3],1));
+	// The temporal scaler gathers a pixel's area over frames from shifted views of the world. The world is stored
+	// bottom up, a step down in clip space is one up its rows.
+	if( RenDev->TemporalActive && InWorld && !S->RenderTarget && !ToOverlay )
+	{
+		Scene.ClipAdjust.Z += 2.f * RenDev->JitterX / Max(D.Viewport[2],1);
+		Scene.ClipAdjust.W -= 2.f * RenDev->JitterY / Max(D.Viewport[3],1);
+	}
 	Scene.Fog				= FPlane(S->FogStart,S->FogEnd,S->FogEnabled ? 1.f : 0.f,0.f);
 	Scene.FogColor			= S->FogColor.Plane();
 	Scene.Options			= FPlane(S->UseDynamicLighting ? 1.f : 0.f,S->UseStaticLighting ? 1.f : 0.f,S->LightingModulate2X ? 1.f : 0.f,RenDev->FrameCount & 1023);

@@ -197,6 +197,8 @@ struct FMetalBackend
 	dispatch_group_t			Compiles = dispatch_group_create();
 	id<MTLFXSpatialScaler>		Scaler = nil;
 	FMetalTexture				Upscaled = {};
+	id<MTLFXTemporalScaler>		TemporalScaler = nil;
+	FMetalTexture				TemporalUpscaled = {};
 
 	std::string					PassName,		// What the next pass draws, see MetalSetPassName.
 								GroupName;		// The debug group open in the encoder, empty for none.
@@ -806,6 +808,7 @@ static MTLPixelFormat PixelFormat(int Format)
 	case MPF_Depth:		return MTLPixelFormatDepth32Float;
 	case MPF_R16F:		return MTLPixelFormatR16Float;
 	case MPF_R32F:		return MTLPixelFormatR32Float;
+	case MPF_RG16F:		return MTLPixelFormatRG16Float;
 	default:			return MTLPixelFormatBGRA8Unorm;
 	}
 }
@@ -1482,4 +1485,67 @@ void MetalEndFrame(FMetalBackend* B)
 	B->FrameOpen = false;
 	Push(B,[](FMetalBackend* B,void*){ EndFrameNow(B); },nullptr);
 	Publish(B);
+}
+
+bool MetalSupportsTemporalUpscaling(FMetalBackend* B)
+{
+	return [MTLFXTemporalScalerDescriptor supportsDevice:B->Device];
+}
+
+FMetalTexture* MetalUpscaleTemporal(FMetalBackend* B,FMetalTexture* Input,FMetalTexture* Depth,FMetalTexture* Motion,int Width,int Height,float JitterX,float JitterY,bool Reset)
+{
+	if( !B->FrameOpen )
+		return nullptr;
+	id<MTLTexture> In = Input->Texture;
+	id<MTLFXTemporalScaler> Scaler = B->TemporalScaler;
+	if( !Scaler || Scaler.inputWidth != In.width || Scaler.inputHeight != In.height || Scaler.outputWidth != (NSUInteger)Width || Scaler.outputHeight != (NSUInteger)Height
+	||	Scaler.colorTextureFormat != In.pixelFormat || Scaler.depthTextureFormat != Depth->Texture.pixelFormat || Scaler.motionTextureFormat != Motion->Texture.pixelFormat )
+	{
+		MTLFXTemporalScalerDescriptor* Desc = [MTLFXTemporalScalerDescriptor new];
+		Desc.inputWidth				= In.width;
+		Desc.inputHeight			= In.height;
+		Desc.outputWidth			= Width;
+		Desc.outputHeight			= Height;
+		Desc.colorTextureFormat		= In.pixelFormat;
+		Desc.depthTextureFormat		= Depth->Texture.pixelFormat;
+		Desc.motionTextureFormat	= Motion->Texture.pixelFormat;
+		Desc.outputTextureFormat	= In.pixelFormat;
+		Desc.autoExposureEnabled	= NO;
+		// The world's size follows the resolution scale and the window, a new scaler per size is made.
+		Scaler = B->TemporalScaler = [Desc newTemporalScalerWithDevice:B->Device];
+		if( !Scaler )
+			return nullptr;
+		MTLTextureDescriptor* Out = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:In.pixelFormat width:Width height:Height mipmapped:NO];
+		Out.usage		= Scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+		Out.storageMode	= MTLStorageModePrivate;
+		B->TemporalUpscaled.Texture	= [B->Device newTextureWithDescriptor:Out];
+		B->TemporalUpscaled.Format	= Input->Format;
+		Reset = true;
+	}
+	struct FArgs { FMetalTexture *Input, *Depth, *Motion; float JitterX, JitterY; bool Reset; };
+	FArgs* Args = (FArgs*)B->Arena.Alloc(sizeof(FArgs));
+	*Args = { Input, Depth, Motion, JitterX, JitterY, Reset };
+	Push(B,[](FMetalBackend* B,void* Data)
+	{
+		FArgs* A = (FArgs*)Data;
+		id<MTLFXTemporalScaler> Scaler = B->TemporalScaler;
+		if( B->Encoder )
+			EndEncoder(B);
+		Scaler.colorTexture			= A->Input->Texture;
+		Scaler.depthTexture			= A->Depth->Texture;
+		Scaler.motionTexture		= A->Motion->Texture;
+		Scaler.outputTexture		= B->TemporalUpscaled.Texture;
+		Scaler.inputContentWidth	= A->Input->Texture.width;
+		Scaler.inputContentHeight	= A->Input->Texture.height;
+		Scaler.jitterOffsetX		= A->JitterX;
+		Scaler.jitterOffsetY		= A->JitterY;
+		Scaler.motionVectorScaleX	= 1.f;
+		Scaler.motionVectorScaleY	= 1.f;
+		Scaler.reset				= A->Reset;
+		Scaler.depthReversed		= NO;
+		[B->Commands pushDebugGroup:@"MetalFX temporal upscale"];
+		[Scaler encodeToCommandBuffer:B->Commands];
+		[B->Commands popDebugGroup];
+	},Args);
+	return &B->TemporalUpscaled;
 }

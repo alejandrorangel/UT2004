@@ -355,7 +355,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 			DepthOfField,
 			HeatHaze,
 			Upscaling,			// MetalFX scales a world smaller than the drawable, otherwise it is stretched.
-			RenderThread;		// Metal's encoding runs on a thread of its own, beside the game's.
+			RenderThread,		// Metal's encoding runs on a thread of its own, beside the game's.
+			TemporalUpscaling;	// MetalFX's temporal scaler takes the world to the drawable, antialiasing it over frames.
 	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
 	FLOAT	DefaultTexMipBias;
@@ -366,7 +367,11 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	UViewport*				LockedViewport;
 	UBOOL					FrameBegun,
 							SupportsBC,
-							SupportsUpscaling;
+							SupportsUpscaling,
+							SupportsTemporalUpscaling,
+							TemporalActive;	// This frame's world is jittered for the temporal scaler.
+	FLOAT					JitterX,		// The world's shift this frame, in its pixels, stored bottom up.
+							JitterY;
 	INT						DrawableWidth,
 							DrawableHeight;
 	DWORD					FrameCount,
@@ -387,7 +392,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 										Volumetric,
 										DepthOfFieldPass,
 										OverlayPass,
-										CopyPass;
+										CopyPass,
+										MotionPass;
 	FMetalPostTarget					OcclusionTarget,
 										OcclusionHistory[2],	// Occlusion averaged over frames, alternating.
 										IndirectTarget,			// Light bounced off nearby surfaces at half the world size.
@@ -396,7 +402,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 										ScatterHistory[2],
 										FocusTarget,			// The lit world with its signed circle of confusion in alpha.
 										OverlayTarget,			// Labels drawn within the world, laid over it after the post processing.
-										ScaledTarget;			// The post processed world at its own size, for MetalFX.
+										ScaledTarget,			// The post processed world at its own size, for MetalFX.
+										MotionTarget;			// Where each pixel of the world was the frame before, for the temporal scaler.
 	FGLSLFog							Fog;
 	FMetalTexture						*ShadowAtlas,			// Distance maps of static lights, as fractions of their radius.
 										*SunShadow;				// Where the sun's shadow begins along its axis, world anchored and wrapping.

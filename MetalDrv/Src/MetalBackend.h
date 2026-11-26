@@ -79,6 +79,7 @@ enum EMetalPixelFormat
 	MPF_RG11B10F,
 	MPF_RGB10A2,
 	MPF_Depth,
+	MPF_RG16F,	// Motion vectors.
 	// Uploaded from floats with MetalUploadFloats.
 	MPF_R16F,
 	MPF_R32F,
@@ -208,5 +209,10 @@ bool MetalSupportsUpscaling(FMetalBackend* B);
 // Scales Input, a gamma encoded colour, up to Width by Height with MetalFX. Returns the result, which the
 // backend owns and keeps until the next call with another size.
 FMetalTexture* MetalUpscale(FMetalBackend* B,FMetalTexture* Input,int Width,int Height);
+// MetalFX's temporal scaler, which antialiases as it scales, also at the same size. Depth is the input's,
+// Motion holds where each pixel was in the frame before, in its pixels, as MPF_RG16F. The input was drawn
+// shifted by Jitter pixels, in [-0.5,0.5], within each pixel. Reset drops the history, after a cut.
+bool MetalSupportsTemporalUpscaling(FMetalBackend* B);
+FMetalTexture* MetalUpscaleTemporal(FMetalBackend* B,FMetalTexture* Input,FMetalTexture* Depth,FMetalTexture* Motion,int Width,int Height,float JitterX,float JitterY,bool Reset);
 
 #endif

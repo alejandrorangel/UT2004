@@ -36,6 +36,7 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("DepthOfField"),	RF_Public)UBoolProperty(CPP_PROPERTY(DepthOfField),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("HeatHaze"),		RF_Public)UBoolProperty(CPP_PROPERTY(HeatHaze),			TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("Upscaling"),		RF_Public)UBoolProperty(CPP_PROPERTY(Upscaling),		TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("TemporalUpscaling"),RF_Public)UBoolProperty(CPP_PROPERTY(TemporalUpscaling),TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("RenderThread"),	RF_Public)UBoolProperty(CPP_PROPERTY(RenderThread),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
@@ -94,6 +95,7 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		GpuName		= appFromAnsi(Name);
 		SupportsBC			= MetalSupportsBC(Backend);
 		SupportsUpscaling	= MetalSupportsUpscaling(Backend);
+		SupportsTemporalUpscaling = MetalSupportsTemporalUpscaling(Backend);
 		debugf(TEXT("MetalDrv: %s, BC textures %i, MetalFX %i"),*GpuName,SupportsBC,SupportsUpscaling);
 		// Beside OpenGLDrv's, in the folder the game writes to: the home folder's or, with -nohomedir, the install's.
 		FString Base = GFileManager->CalcHomeDir();
@@ -110,6 +112,7 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		StartPostProgram(DepthOfFieldPass,"Depth of field",GLSLDepthOfFieldFragmentShader,1);
 		StartPostProgram(OverlayPass,"Overlay",GLSLOverlayFragmentShader,1);
 		StartPostProgram(CopyPass,"Copy",GLSLCopyFragmentShader,1);
+		StartPostProgram(MotionPass,"Motion vectors",GLSLMotionFragmentShader);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	MetalSetRenderThread(Backend,RenderThread != 0);
@@ -136,7 +139,7 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 			MetalReleaseTexture(SunShadow);
 		ShadowAtlas = SunShadow = NULL;
 		FlushShadows();
-		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass, &CopyPass };
+		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass, &CopyPass, &MotionPass };
 		for( INT i=0; i<ARRAY_COUNT(Posts); i++ )
 		{
 			if( Posts[i]->Program )
@@ -264,6 +267,13 @@ UBOOL UMetalRenderDevice::ResourceCached(QWORD CacheId)
 
 UBOOL UMetalRenderDevice::Exec(const TCHAR* Cmd,FOutputDevice& Ar)
 {
+	// TEMPORAL toggles MetalFX's temporal scaler, not saved.
+	if( ParseCommand(&Cmd,TEXT("TEMPORAL")) )
+	{
+		TemporalUpscaling = !TemporalUpscaling;
+		Ar.Logf(TEXT("Temporal upscaling %s"),TemporalUpscaling ? TEXT("on") : TEXT("off"));
+		return 1;
+	}
 	// RENDERTHREAD toggles the render thread, not saved.
 	if( ParseCommand(&Cmd,TEXT("RENDERTHREAD")) )
 	{
@@ -315,6 +325,21 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 		// Window resizes and the menu's settings reach the device without SetRes.
 		INT Scale = Clamp(ResolutionScale,50,100);
 		CreateWorld((Width * Scale + 99) / 100,(Height * Scale + 99) / 100,Antialiasing ? 4 : 0,(ScreenSpaceReflections || GlobalIllumination) ? MET_Max : 0);
+		// Eight points of the Halton sequence in bases 2 and 3 cover the pixel evenly before they repeat.
+		TemporalActive = TemporalUpscaling && SupportsTemporalUpscaling;
+		JitterX = JitterY = 0.f;
+		if( TemporalActive )
+		{
+			INT Index = FrameCount % 8 + 1;
+			FLOAT H2 = 0.f, H3 = 0.f, F = 0.5f;
+			for( INT i=Index; i; i/=2, F*=0.5f )
+				H2 += F * (i % 2);
+			F = 1.f / 3.f;
+			for( INT i=Index; i; i/=3, F/=3.f )
+				H3 += F * (i % 3);
+			JitterX = H2 - 0.5f;
+			JitterY = H3 - 0.5f;
+		}
 	}
 	LockedViewport = Viewport;
 	RenderInterface.Locked(Viewport);
@@ -420,7 +445,7 @@ void UMetalRenderDevice::CreatePostTarget(FMetalPostTarget& Target,INT Width,INT
 void UMetalRenderDevice::DestroyPostTargets()
 {
 	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1],
-		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget, &OverlayTarget, &ScaledTarget };
+		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget, &OverlayTarget, &ScaledTarget, &MotionTarget };
 	for( INT i=0; i<ARRAY_COUNT(Targets); i++ )
 	{
 		if( Targets[i]->Texture )
@@ -530,7 +555,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 {
 	guard(UMetalRenderDevice::PostProcess);
 
-	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass, &CopyPass };
+	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass, &CopyPass, &MotionPass };
 	for( INT i=0; i<ARRAY_COUNT(Needed); i++ )
 		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 || (Needed[i]->Direct && MetalProgramReady(Needed[i]->Direct,1) != 1) )
 			return;
@@ -638,7 +663,9 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	};
 	// A world smaller than the drawable is finished at its own size and scaled up by MetalFX, otherwise the
 	// last pass stretches it into the drawable like OpenGLDrv.
-	UBOOL			Upscale = Upscaling && SupportsUpscaling && (World.Width < DrawableWidth || World.Height < DrawableHeight);
+	// The temporal scaler also runs at the drawable's size, then it only antialiases.
+	UBOOL			Temporal = TemporalActive,
+					Upscale = Temporal || (Upscaling && SupportsUpscaling && (World.Width < DrawableWidth || World.Height < DrawableHeight));
 	if( Upscale )
 		CreatePostTarget(ScaledTarget,World.Width,World.Height,MPF_BGRA8);
 	FMetalTexture*	Final = Upscale ? ScaledTarget.Texture : NULL;
@@ -658,7 +685,20 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 		DrawFullscreen(P,Final,FinalWidth,FinalHeight,Inputs,ARRAY_COUNT(Inputs));
 	if( Upscale )
 	{
-		FMetalTexture* Upscaled = MetalUpscale(Backend,ScaledTarget.Texture,DrawableWidth,DrawableHeight);
+		FMetalTexture* Upscaled = NULL;
+		if( Temporal )
+		{
+			CreatePostTarget(MotionTarget,World.Width,World.Height,MPF_RG16F);
+			MotionPass.Set("Proj",Proj);
+			MotionPass.Set("Reproject",&Reproject.M[0][0],sizeof(FMatrix));
+			MotionPass.Set("PrevProj",PrevProj);
+			FMetalPostInput Motion[] = { { "Depth", World.Depth } };
+			DrawFullscreen(MotionPass,MotionTarget.Texture,MotionTarget.Width,MotionTarget.Height,Motion,ARRAY_COUNT(Motion));
+			// Without a view last frame, as after a cut or a load, the history is of something else.
+			Upscaled = MetalUpscaleTemporal(Backend,ScaledTarget.Texture,World.Depth,MotionTarget.Texture,DrawableWidth,DrawableHeight,JitterX,JitterY,!ViewValid || !PrevViewValid);
+		}
+		else
+			Upscaled = MetalUpscale(Backend,ScaledTarget.Texture,DrawableWidth,DrawableHeight);
 		FMetalPostInput Copy[] = { { "Frame", Upscaled ? Upscaled : ScaledTarget.Texture } };
 		DrawFullscreen(CopyPass,NULL,DrawableWidth,DrawableHeight,Copy,ARRAY_COUNT(Copy));
 	}

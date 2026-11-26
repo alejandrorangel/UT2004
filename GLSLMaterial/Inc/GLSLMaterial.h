@@ -280,6 +280,7 @@ extern const ANSICHAR* GLSLCompositeFragmentShader;
 extern const ANSICHAR* GLSLDepthOfFieldFragmentShader;
 extern const ANSICHAR* GLSLVolumetricFragmentShader;
 extern const ANSICHAR* GLSLResolveFragmentShader;
+extern const ANSICHAR* GLSLMotionFragmentShader;
 extern const ANSICHAR* GLSLOcclusionResolveFragmentShader;
 
 #endif
