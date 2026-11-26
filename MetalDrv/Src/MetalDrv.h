@@ -120,6 +120,7 @@ enum EMetalUniform
 	MU_Wind,
 	MU_AlphaRef,
 	MU_Probe,
+	MU_SampleCount,
 	MU_Matrix0,
 	MU_Constant0 = MU_Matrix0 + GLSL_MAX_MATRICES,
 	MU_Max = MU_Constant0 + GLSL_MAX_CONSTANTS

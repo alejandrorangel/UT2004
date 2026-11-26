@@ -633,12 +633,31 @@ public:
 			// Multisampling smooths triangle edges, not the outline a plant's texture cuts. Its alpha becomes how
 			// much of the pixel the outline covers. A tree's leaves that only drop their clear texels blend
 			// softly from zero and have no outline to sharpen.
+			UBOOL Sharpened = 0;
 			if( State.AlphaRef > 0.f && S.Instanced && State.SrcBlend == GB_SrcAlpha && State.DstBlend == GB_OneMinusSrcAlpha )
 			{
 				K(appRound(State.AlphaRef * 255.f));
 				Emit(TEXT("\tr%i.a = clamp((r%i.a - %f) / max(fwidth(r%i.a), 0.0001) + 0.5, 0.0, 1.0);\n"),C,C,State.AlphaRef,C);
 				State.AlphaRef = 0.f;
+				Sharpened = 1;
 			}
+			// What else cuts an outline, fences, grates and leaves drawn solid, covers as many samples as the
+			// sharpened alpha covers of the pixel, rotated from pixel to pixel so the resolve dithers evenly.
+			// The alpha itself goes on to the heat haze. Instanced foliage ands it with its fade.
+			if( !Sharpened )
+				// A shader that writes the mask anywhere leaves it undefined where it does not, which Metal
+				// takes as no samples. Single sampled targets, such as the HUD's, keep them all.
+				Emit(TEXT("#ifdef NUM_SAMPLES\n")
+					 TEXT("%s")
+					 TEXT("\tif (NUM_SAMPLES > 1)\n")
+					 TEXT("\t{\n")
+					 TEXT("\t\tint Covered = int(clamp((r%i.a - AlphaRef) / max(fwidth(r%i.a), 0.0001) + 0.5, 0.0, 1.0) * float(NUM_SAMPLES) + 0.5);\n")
+					 TEXT("\t\tif (Covered == 0) discard;\n")
+					 TEXT("\t\tint All = (1 << NUM_SAMPLES) - 1, Turn = (int(gl_FragCoord.x) + 2 * int(gl_FragCoord.y)) & (NUM_SAMPLES - 1), Bits = (1 << Covered) - 1;\n")
+					 TEXT("\t\tgl_SampleMask[0] = %s((Bits << Turn) | (Bits >> (NUM_SAMPLES - Turn))) & All;\n")
+					 TEXT("\t}\n")
+					 TEXT("\telse\n")
+					 TEXT("#endif\n"),S.Instanced ? TEXT("") : TEXT("\tgl_SampleMask[0] = -1;\n"),C,C,S.Instanced ? TEXT("Mask & ") : TEXT(""));
 			Emit(TEXT("\tif (r%i.a <= AlphaRef) discard;\n"),C);
 		}
 		Emit(TEXT("\tFragColor = vec4(ApplyFog(r%i.rgb, %s), r%i.a);\n"),C,FogTarget(),C);
@@ -1388,11 +1407,20 @@ const ANSICHAR* GLSLVertexShader =
 
 const ANSICHAR* GLSLFragmentPrologue =
 	"#version 300 es\n"
-	// For the foliage fade's sample mask, WebGL 2 lacks it.
+	// For the sample masks of the foliage fade and the alpha coverage, WebGL 2 lacks it. Vulkan's GLSL, which
+	// MetalDrv translates through, has the mask but no gl_NumSamples, the device sets SampleCount instead.
 	"#ifdef GL_OES_sample_variables\n"
 	"#extension GL_OES_sample_variables : enable\n"
+	"#ifdef VULKAN\n"
+	"#define NUM_SAMPLES int(SampleCount)\n"
+	"#else\n"
+	"#define NUM_SAMPLES gl_NumSamples\n"
+	"#endif\n"
 	"#endif\n"
 	"precision highp float;\n"
+	"#if defined(GL_OES_sample_variables) && defined(VULKAN)\n"
+	"uniform float SampleCount;\n"
+	"#endif\n"
 	GLSL_SCENE_BLOCK
 	"in vec3 vWorldPos;\n"
 	"in vec3 vRestPos;\n"
@@ -1568,8 +1596,8 @@ FString GLSLFragmentSource(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Inp
 	const TCHAR* Fade = Input.Instanced ? TEXT("in vec2 vFade;\n") : TEXT("");
 	const TCHAR* Dissolve = Input.Instanced
 		? TEXT("\tfloat Samples = 1.0;\n")
-		  TEXT("#ifdef GL_OES_sample_variables\n")
-		  TEXT("\tSamples = float(gl_NumSamples);\n")
+		  TEXT("#ifdef NUM_SAMPLES\n")
+		  TEXT("\tSamples = float(max(NUM_SAMPLES, 1));\n")
 		  TEXT("#endif\n")
 		  TEXT("\tuvec3 At = uvec3(gl_FragCoord.xy, Samples > 1.0 ? 0.0 : Options.w);\n")
 		  TEXT("\tuint H = At.x * 1973u + At.y * 9277u + At.z * 26699u;\n")
@@ -1583,7 +1611,7 @@ FString GLSLFragmentSource(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Inp
 		  TEXT("\t\tif (vFade.x > T && vFade.y >= 1.0 - T) Mask |= 1 << i;\n")
 		  TEXT("\t}\n")
 		  TEXT("\tif (Mask == 0) discard;\n")
-		  TEXT("#ifdef GL_OES_sample_variables\n")
+		  TEXT("#ifdef NUM_SAMPLES\n")
 		  TEXT("\tgl_SampleMask[0] = Mask;\n")
 		  TEXT("#endif\n")
 		: TEXT("");

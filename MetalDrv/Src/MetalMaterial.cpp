@@ -126,7 +126,7 @@ UBOOL UMetalRenderDevice::ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait)
 
 	// glslang lays the loose uniforms out once for both stages, so either stage's list has all of them.
 	const FMetalShaderResult* Layout = MetalProgramLayout(Entry->Program);
-	static const ANSICHAR* Names[] = { "LocalToWorld", "NormalToWorld", "WorldToLightmap", "InstanceRange", "Wind", "AlphaRef", "Probe" };
+	static const ANSICHAR* Names[] = { "LocalToWorld", "NormalToWorld", "WorldToLightmap", "InstanceRange", "Wind", "AlphaRef", "Probe", "SampleCount" };
 	for( INT Stage=0; Stage<MSS_Max; Stage++ )
 	{
 		Entry->UniformSize = Max(Entry->UniformSize,Layout->UniformSize[Stage]);

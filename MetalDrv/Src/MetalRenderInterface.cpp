@@ -703,6 +703,9 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 
 	// Where the draw goes. Metal keeps render targets top down like D3D, the world is flipped to GL's bottom up.
 	UBOOL BottomUp = CommitTarget(S,D.Viewport,ToOverlay);
+	// The sample masks of the alpha coverage and the foliage fade need the target's count, only the world is multisampled.
+	FLOAT SampleCount = !S->RenderTarget && !ToOverlay && InWorld && RenDev->World.Color && RenDev->World.Samples ? RenDev->World.Samples : 1.f;
+	PutUniform(Uniforms,P->Uniforms[MU_SampleCount],&SampleCount,sizeof(FLOAT));
 	D.DepthNear	= 0.f;
 	D.DepthFar	= 1.f;
 	// The weapon gets the front of the depth range, so walls never cut into it.
