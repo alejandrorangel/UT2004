@@ -36,12 +36,14 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("DepthOfField"),	RF_Public)UBoolProperty(CPP_PROPERTY(DepthOfField),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("HeatHaze"),		RF_Public)UBoolProperty(CPP_PROPERTY(HeatHaze),			TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("Upscaling"),		RF_Public)UBoolProperty(CPP_PROPERTY(Upscaling),		TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("RenderThread"),	RF_Public)UBoolProperty(CPP_PROPERTY(RenderThread),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
 	// Offline play has no frame rate cap, so without vsync the GPU draws frames the display never shows.
 	UseVSync = 1;
 	ReduceMouseLag = 1;
 	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = DepthOfField = HeatHaze = Upscaling = 1;
+	RenderThread = 1;
 	// About half the pixels, which MetalFX scales up close to the native look for half the work of every effect.
 	ResolutionScale = 67;
 }
@@ -110,6 +112,7 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		StartPostProgram(CopyPass,"Copy",GLSLCopyFragmentShader,1);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
+	MetalSetRenderThread(Backend,RenderThread != 0);
 	Viewport->PendingFrame = 0;
 	return 1;
 
@@ -261,6 +264,15 @@ UBOOL UMetalRenderDevice::ResourceCached(QWORD CacheId)
 
 UBOOL UMetalRenderDevice::Exec(const TCHAR* Cmd,FOutputDevice& Ar)
 {
+	// RENDERTHREAD toggles the render thread, not saved.
+	if( ParseCommand(&Cmd,TEXT("RENDERTHREAD")) )
+	{
+		RenderThread = !RenderThread;
+		if( Backend )
+			MetalSetRenderThread(Backend,RenderThread != 0);
+		Ar.Logf(TEXT("Render thread %s"),RenderThread ? TEXT("on") : TEXT("off"));
+		return 1;
+	}
 	// METALCAPTURE writes the next frame as a GPU trace for Xcode, next to the screenshots.
 	if( ParseCommand(&Cmd,TEXT("METALCAPTURE")) )
 	{

@@ -8,8 +8,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <os/lock.h>
+#include <pthread.h>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -107,6 +112,50 @@ struct FMetalFormats
 	int				Samples;
 };
 
+// What the render thread carries out, in the order the game asked for it. Data lives in the arena.
+struct FMetalCommand
+{
+	void	(*Run)(FMetalBackend* B,void* Data);
+	void*	Data;
+};
+
+// Room for the commands' data, given back all at once when the render thread has caught up.
+struct FMetalArena
+{
+	enum { CHUNK = 1 << 20 };
+	std::vector<std::pair<char*,size_t>>	Chunks;
+	size_t									Current = 0,
+											Used = 0;
+
+	void* Alloc(size_t Size)
+	{
+		Size = (Size + 15) & ~(size_t)15;
+		while( Current < Chunks.size() && Used + Size > Chunks[Current].second )
+		{
+			Current++;
+			Used = 0;
+		}
+		if( Current == Chunks.size() )
+		{
+			size_t Bytes = Size > CHUNK ? Size : CHUNK;
+			Chunks.push_back(std::make_pair((char*)malloc(Bytes),Bytes));
+			Used = 0;
+		}
+		void* Result = Chunks[Current].first + Used;
+		Used += Size;
+		return Result;
+	}
+	void Reset()
+	{
+		Current = Used = 0;
+	}
+	~FMetalArena()
+	{
+		for( auto& Chunk : Chunks )
+			free(Chunk.first);
+	}
+};
+
 struct FMetalBackend
 {
 	SDL_Window*					Window = nullptr;
@@ -165,7 +214,117 @@ struct FMetalBackend
 	NSMutableArray<id<MTLBinaryArchive>>*	Archives = nil;
 	id<MTLBinaryArchive>		Archive = nil;
 	bool						ArchiveChanged = false;
+	// The render thread, see MetalSetRenderThread. Everything that encodes runs there while it is on,
+	// what reads results or changes how frames go waits for it to catch up first.
+	bool						FrameOpen = false;	// The game's side of the frame, between begin and end.
+	bool						Threaded = false;
+	std::thread					Worker;
+	std::mutex					QueueLock;
+	std::condition_variable		QueueWake,
+								QueueDone;
+	std::vector<FMetalCommand>	Pending,		// The game thread's, not handed over yet.
+								Published;
+	unsigned long long			Submitted = 0,
+								Executed = 0;
+	bool						Stopping = false;
+	FMetalArena					Arena;
+	os_unfair_lock				TransientLock = OS_UNFAIR_LOCK_INIT;
 };
+
+// Only one backend exists, the release functions find it here.
+static FMetalBackend* GBackend = nullptr;
+
+static void Publish(FMetalBackend* B)
+{
+	if( B->Pending.empty() )
+		return;
+	{
+		std::lock_guard<std::mutex> Lock(B->QueueLock);
+		B->Published.insert(B->Published.end(),B->Pending.begin(),B->Pending.end());
+		B->Submitted += B->Pending.size();
+	}
+	B->Pending.clear();
+	B->QueueWake.notify_one();
+}
+
+// Returns once the render thread carried out everything asked for so far.
+static void Drain(FMetalBackend* B)
+{
+	if( !B->Threaded )
+		return;
+	Publish(B);
+	std::unique_lock<std::mutex> Lock(B->QueueLock);
+	B->QueueDone.wait(Lock,[B]{ return B->Executed == B->Submitted; });
+	B->Arena.Reset();
+}
+
+// Runs Run at once without the render thread.
+static void Push(FMetalBackend* B,void (*Run)(FMetalBackend*,void*),void* Data)
+{
+	if( !B->Threaded )
+	{
+		Run(B,Data);
+		B->Arena.Reset();
+		return;
+	}
+	B->Pending.push_back({ Run, Data });
+	// Handed over in batches, waking the thread per command cost more than it saved.
+	if( B->Pending.size() >= 32 )
+		Publish(B);
+}
+
+static void WorkerMain(FMetalBackend* B)
+{
+	pthread_setname_np("MetalDrv render");
+	std::vector<FMetalCommand> Work;
+	for( ;; )
+	{
+		{
+			std::unique_lock<std::mutex> Lock(B->QueueLock);
+			B->QueueWake.wait(Lock,[B]{ return B->Stopping || !B->Published.empty(); });
+			if( B->Published.empty() )
+				return;
+			Work.swap(B->Published);
+		}
+		@autoreleasepool
+		{
+			for( const FMetalCommand& Command : Work )
+				Command.Run(B,Command.Data);
+		}
+		{
+			std::lock_guard<std::mutex> Lock(B->QueueLock);
+			B->Executed += Work.size();
+		}
+		B->QueueDone.notify_all();
+		Work.clear();
+	}
+}
+
+void MetalSetRenderThread(FMetalBackend* B,bool On)
+{
+	if( On == B->Threaded )
+		return;
+	Drain(B);
+	if( On )
+	{
+		B->Stopping	= false;
+		B->Threaded	= true;
+		// The game thread's own class, the frame waits for it as much as for the game.
+		B->Worker = std::thread([B]{ pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0); WorkerMain(B); });
+	}
+	else
+	{
+		{
+			std::lock_guard<std::mutex> Lock(B->QueueLock);
+			B->Stopping = true;
+		}
+		B->QueueWake.notify_one();
+		B->Worker.join();
+		B->Threaded = false;
+	}
+}
+
+static void SetTargetNow(FMetalBackend* B,const FMetalTarget* Target);
 
 // A triangle over the viewport, whose depth range is the clear's depth.
 static const char* ClearShaders =
@@ -223,6 +382,7 @@ FMetalBackend* MetalCreate(SDL_Window* Window,char* Name,int NameSize)
 			strncpy(Name,Device.name.UTF8String,NameSize - 1);
 			Name[NameSize - 1] = 0;
 		}
+		GBackend = B;
 		return B;
 	}
 }
@@ -231,11 +391,14 @@ void MetalDestroy(FMetalBackend* B)
 {
 	if( !B )
 		return;
+	MetalSetRenderThread(B,false);
 	// The background compiles use the device.
 	dispatch_group_wait(B->Compiles,DISPATCH_TIME_FOREVER);
 	MetalSaveCache(B);
 	MetalWaitIdle(B);
 	SDL_Metal_DestroyView(B->View);
+	if( GBackend == B )
+		GBackend = nullptr;
 	delete B;
 }
 
@@ -246,6 +409,7 @@ bool MetalSupportsBC(FMetalBackend* B)
 
 void MetalSetPresentMode(FMetalBackend* B,bool VSync,bool LowLatency)
 {
+	Drain(B);
 	B->Layer.displaySyncEnabled = VSync;
 	int Wanted = LowLatency ? 1 : 2;
 	if( Wanted == B->MaxFramesInFlight )
@@ -258,6 +422,9 @@ void MetalSetPresentMode(FMetalBackend* B,bool VSync,bool LowLatency)
 
 bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 {
+	// The render thread finishes the frame before, its encoding and present ran beside this frame's game.
+	Drain(B);
+	B->FrameOpen = false;
 	int W = 0, H = 0;
 	SDL_GetWindowSizeInPixels(B->Window,&W,&H);
 	if( W <= 0 || H <= 0 )
@@ -285,7 +452,7 @@ bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 	}
 	B->DrawableStarted = false;
 	B->TargetIsDrawable = false;
-	MetalSetTarget(B,nullptr);
+	SetTargetNow(B,nullptr);
 
 	// The frame slot is free, so the ring that frame used is too.
 	FMetalRing& Ring = B->Rings[++B->Frame % RING_COUNT];
@@ -311,6 +478,7 @@ bool MetalBeginFrame(FMetalBackend* B,int* Width,int* Height)
 	[B->Commands addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(Slots); }];
 	*Width = W;
 	*Height = H;
+	B->FrameOpen = true;
 	return true;
 }
 
@@ -325,7 +493,7 @@ static void EndEncoder(FMetalBackend* B)
 	B->Encoder = nil;
 }
 
-void MetalSetPassName(FMetalBackend* B,const char* Name)
+static void SetPassNameNow(FMetalBackend* B,const char* Name)
 {
 	B->PassName = Name ? Name : "";
 	if( !B->Encoder || B->PassName == B->GroupName )
@@ -339,7 +507,7 @@ void MetalSetPassName(FMetalBackend* B,const char* Name)
 
 static MTLPixelFormat PixelFormat(int Format);
 
-void MetalSetTarget(FMetalBackend* B,const FMetalTarget* Target)
+static void SetTargetNow(FMetalBackend* B,const FMetalTarget* Target)
 {
 	FMetalTarget New = {};
 	if( Target )
@@ -430,7 +598,7 @@ static void BeginPass(FMetalBackend* B)
 	B->ClearColor = B->ClearDepth = false;
 }
 
-void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,bool Depth,float DepthValue,const int* Rect)
+static void ClearNow(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,bool Depth,float DepthValue,const int* Rect)
 {
 	if( !B->Commands || (!Color && !Depth) )
 		return;
@@ -490,12 +658,12 @@ void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,boo
 	B->Bound.Reset();
 }
 
-void MetalEndFrame(FMetalBackend* B)
+static void EndFrameNow(FMetalBackend* B)
 {
 	if( !B->Commands )
 		return;
 	// A frame that never drew into the drawable still has to clear it.
-	MetalSetTarget(B,nullptr);
+	SetTargetNow(B,nullptr);
 	BeginPass(B);
 	EndEncoder(B);
 	bool Capturing = B->CaptureRequested && !B->Layer.framebufferOnly;
@@ -540,12 +708,14 @@ bool MetalCaptureFrame(FMetalBackend* B,const char* Path,char* Error,int ErrorSi
 		snprintf(Error,ErrorSize,"Metal writes GPU traces only for a game started with MTL_CAPTURE_ENABLED=1 in its environment");
 		return false;
 	}
+	Drain(B);
 	B->CapturePath = Path;
 	return true;
 }
 
 void MetalRequestCapture(FMetalBackend* B)
 {
+	Drain(B);
 	// The layer hands out readable drawables from the next one on.
 	B->Layer.framebufferOnly = NO;
 	B->CaptureRequested = true;
@@ -554,6 +724,7 @@ void MetalRequestCapture(FMetalBackend* B)
 
 bool MetalTakeCapture(FMetalBackend* B,int* Width,int* Height,const unsigned char** Pixels)
 {
+	Drain(B);
 	if( !B->Captured )
 		return false;
 	B->Captured	= false;
@@ -565,6 +736,7 @@ bool MetalTakeCapture(FMetalBackend* B,int* Width,int* Height,const unsigned cha
 
 void MetalWaitIdle(FMetalBackend* B)
 {
+	Drain(B);
 	// Taking every slot means no frame is in flight.
 	for( int i=0; i<B->MaxFramesInFlight; i++ )
 		dispatch_semaphore_wait(B->FrameSlots,DISPATCH_TIME_FOREVER);
@@ -585,13 +757,19 @@ void* MetalBufferContents(FMetalBuffer* Buffer)
 }
 
 // The command buffers keep what they use alive, so a buffer may go while the GPU reads it.
+// Released after the draws asked for before, which may still be waiting for the render thread.
 void MetalReleaseBuffer(FMetalBuffer* Buffer)
 {
-	delete Buffer;
+	if( GBackend && GBackend->Threaded )
+		Push(GBackend,[](FMetalBackend*,void* Data){ delete (FMetalBuffer*)Data; },Buffer);
+	else
+		delete Buffer;
 }
 
 void* MetalTransient(FMetalBackend* B,int Size,int Alignment,FMetalBuffer** Buffer,int* Offset)
 {
+	// Both threads take from the ring, the game for its vertices and the render thread for index copies.
+	struct FGuard { os_unfair_lock* L; FGuard(os_unfair_lock* In) : L(In) { os_unfair_lock_lock(L); } ~FGuard() { os_unfair_lock_unlock(L); } } Guard(&B->TransientLock);
 	// The handles stay valid for the frame, the buffers they name live in the ring.
 	static thread_local FMetalBuffer Handles[RING_COUNT][256];
 	FMetalRing& Ring = B->Rings[B->Frame % RING_COUNT];
@@ -685,7 +863,10 @@ void MetalUploadFloats(FMetalTexture* Texture,int X,int Y,int Width,int Height,c
 
 void MetalReleaseTexture(FMetalTexture* Texture)
 {
-	delete Texture;
+	if( GBackend && GBackend->Threaded )
+		Push(GBackend,[](FMetalBackend*,void* Data){ delete (FMetalTexture*)Data; },Texture);
+	else
+		delete Texture;
 }
 
 static void MakeDirectories(const std::string& Path)
@@ -697,6 +878,7 @@ static void MakeDirectories(const std::string& Path)
 
 void MetalSetCacheDirectory(FMetalBackend* B,const char* Directory)
 {
+	Drain(B);
 	@autoreleasepool
 	{
 		B->CacheDirectory = Directory;
@@ -726,6 +908,7 @@ void MetalSetCacheDirectory(FMetalBackend* B,const char* Directory)
 
 void MetalSaveCache(FMetalBackend* B)
 {
+	Drain(B);
 	if( !B->Archive || !B->ArchiveChanged )
 		return;
 	@autoreleasepool
@@ -892,7 +1075,10 @@ const char* MetalProgramError(FMetalProgram* Program)
 
 void MetalReleaseProgram(FMetalProgram* Program)
 {
-	delete Program;
+	if( GBackend && GBackend->Threaded )
+		Push(GBackend,[](FMetalBackend*,void* Data){ delete (FMetalProgram*)Data; },Program);
+	else
+		delete Program;
 }
 
 void MetalSetProgramLabel(FMetalProgram* Program,const char* Label)
@@ -1067,7 +1253,7 @@ static id<MTLSamplerState> Sampler(FMetalBackend* B,unsigned Flags)
 	return B->Samplers[Flags];
 }
 
-void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
+static void DrawNow(FMetalBackend* B,const FMetalDraw* D)
 {
 	if( !B->Commands || !D->Program || D->Count <= 0 || D->Program->S->Status.load(std::memory_order_acquire) != 1 )
 		return;
@@ -1188,7 +1374,7 @@ bool MetalSupportsUpscaling(FMetalBackend* B)
 
 FMetalTexture* MetalUpscale(FMetalBackend* B,FMetalTexture* Input,int Width,int Height)
 {
-	if( !B->Commands )
+	if( !B->FrameOpen )
 		return nullptr;
 	id<MTLTexture> In = Input->Texture;
 	if( !B->Scaler || B->Scaler.inputWidth != In.width || B->Scaler.inputHeight != In.height
@@ -1212,17 +1398,88 @@ FMetalTexture* MetalUpscale(FMetalBackend* B,FMetalTexture* Input,int Width,int 
 		B->Upscaled.Texture	= [B->Device newTextureWithDescriptor:Out];
 		B->Upscaled.Format	= Input->Format;
 	}
-	// The scaler encodes passes of its own.
-	if( B->Encoder )
+	// Encoded with the draws before, the scaler was made here as no frame of the render thread's uses it.
+	Push(B,[](FMetalBackend* B,void* Data)
 	{
-		EndEncoder(B);
-	}
-	B->Scaler.colorTexture			= In;
-	B->Scaler.outputTexture			= B->Upscaled.Texture;
-	B->Scaler.inputContentWidth		= In.width;
-	B->Scaler.inputContentHeight	= In.height;
-	[B->Commands pushDebugGroup:@"MetalFX upscale"];
-	[B->Scaler encodeToCommandBuffer:B->Commands];
-	[B->Commands popDebugGroup];
+		id<MTLTexture> In = ((FMetalTexture*)Data)->Texture;
+		// The scaler encodes passes of its own.
+		if( B->Encoder )
+			EndEncoder(B);
+		B->Scaler.colorTexture			= In;
+		B->Scaler.outputTexture			= B->Upscaled.Texture;
+		B->Scaler.inputContentWidth		= In.width;
+		B->Scaler.inputContentHeight	= In.height;
+		[B->Commands pushDebugGroup:@"MetalFX upscale"];
+		[B->Scaler encodeToCommandBuffer:B->Commands];
+		[B->Commands popDebugGroup];
+	},Input);
 	return &B->Upscaled;
+}
+
+/*-----------------------------------------------------------------------------
+	What the game calls, carried out on the render thread when it is on.
+-----------------------------------------------------------------------------*/
+
+void MetalSetPassName(FMetalBackend* B,const char* Name)
+{
+	size_t Length = Name ? strlen(Name) : 0;
+	char* Copy = (char*)B->Arena.Alloc(Length + 1);
+	memcpy(Copy,Name ? Name : "",Length + 1);
+	Push(B,[](FMetalBackend* B,void* Data){ SetPassNameNow(B,(const char*)Data); },Copy);
+}
+
+void MetalSetTarget(FMetalBackend* B,const FMetalTarget* Target)
+{
+	struct FArgs { bool Drawable; FMetalTarget Target; };
+	FArgs* Args = (FArgs*)B->Arena.Alloc(sizeof(FArgs));
+	Args->Drawable = Target == nullptr;
+	if( Target )
+		Args->Target = *Target;
+	Push(B,[](FMetalBackend* B,void* Data){ FArgs* Args = (FArgs*)Data; SetTargetNow(B,Args->Drawable ? nullptr : &Args->Target); },Args);
+}
+
+void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,bool Depth,float DepthValue,const int* Rect)
+{
+	if( !B->FrameOpen )
+		return;
+	struct FArgs { bool Color, Depth; float R, G, Bl, A, DepthValue; int Rect[4]; };
+	FArgs* Args = (FArgs*)B->Arena.Alloc(sizeof(FArgs));
+	*Args = { Color, Depth, R, G, Bl, A, DepthValue, { Rect[0], Rect[1], Rect[2], Rect[3] } };
+	Push(B,[](FMetalBackend* B,void* Data){ FArgs* a = (FArgs*)Data; ClearNow(B,a->Color,a->R,a->G,a->Bl,a->A,a->Depth,a->DepthValue,a->Rect); },Args);
+}
+
+// The draw is copied with the uniforms and the scene block it points to, which the game reuses.
+void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
+{
+	if( !B->FrameOpen )
+		return;
+	if( !B->Threaded )
+	{
+		DrawNow(B,D);
+		return;
+	}
+	int UniformSize = D->UniformSize > 0 ? (D->UniformSize + 15) & ~15 : 0, SceneSize = D->SceneSize > 0 ? D->SceneSize : 0;
+	FMetalDraw* Copy = (FMetalDraw*)B->Arena.Alloc(sizeof(FMetalDraw) + UniformSize + SceneSize);
+	memcpy(Copy,D,sizeof(FMetalDraw));
+	unsigned char* Bytes = (unsigned char*)(Copy + 1);
+	if( D->UniformSize > 0 )
+	{
+		memcpy(Bytes,D->Uniforms,D->UniformSize);
+		Copy->Uniforms = Bytes;
+	}
+	if( SceneSize )
+	{
+		memcpy(Bytes + UniformSize,D->Scene,SceneSize);
+		Copy->Scene = Bytes + UniformSize;
+	}
+	Push(B,[](FMetalBackend* B,void* Data){ DrawNow(B,(const FMetalDraw*)Data); },Copy);
+}
+
+void MetalEndFrame(FMetalBackend* B)
+{
+	if( !B->FrameOpen )
+		return;
+	B->FrameOpen = false;
+	Push(B,[](FMetalBackend* B,void*){ EndFrameNow(B); },nullptr);
+	Publish(B);
 }

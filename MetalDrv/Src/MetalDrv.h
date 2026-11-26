@@ -353,7 +353,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 			VolumetricFog,
 			DepthOfField,
 			HeatHaze,
-			Upscaling;			// MetalFX scales a world smaller than the drawable, otherwise it is stretched.
+			Upscaling,			// MetalFX scales a world smaller than the drawable, otherwise it is stretched.
+			RenderThread;		// Metal's encoding runs on a thread of its own, beside the game's.
 	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
 	FLOAT	DefaultTexMipBias;

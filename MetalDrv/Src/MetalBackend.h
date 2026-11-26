@@ -33,6 +33,9 @@ bool MetalSupportsBC(FMetalBackend* B);
 // Without vsync the layer presents as soon as a frame is done. With LowLatency only one frame is in
 // flight, the CPU waits for the GPU like OpenGLDrv's ReduceMouseLag fence, otherwise two are.
 void MetalSetPresentMode(FMetalBackend* B,bool VSync,bool LowLatency);
+// With it on, what encodes is queued and carried out in order on a thread of its own, beside the game.
+// Calls that read back or change how frames go wait for it to catch up.
+void MetalSetRenderThread(FMetalBackend* B,bool On);
 
 // Waits for a free frame slot and takes the layer's next drawable at the window's pixel size, which
 // Width and Height receive. False when there is none to draw into, like a minimised window.
