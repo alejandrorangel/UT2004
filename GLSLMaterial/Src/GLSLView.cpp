@@ -174,7 +174,12 @@ FLOAT FGLSLView::PickFocus(UViewport* Viewport,const FMatrix& ViewWorldToCamera)
 	APlayerController*	Player = Viewport->Actor;
 	FCheckResult		Hit;
 	FLOAT				Distance = Range;
-	if( Player && Player->XLevel && !Player->XLevel->SingleLineCheck(Hit,Player->ViewTarget,CameraToWorld.TransformFVector(FVector(0,0,Range)),Camera,TRACE_World | TRACE_Pawns) )
+	// Behind the view target, as when spectating, it is what the view is about. The trace passed it to the
+	// wall beyond, or hit the wall the camera was pushed against, and blurred the player either way.
+	if( Player && Player->bBehindView && Player->ViewTarget && Player->ViewTarget != Player )
+		Distance = Max((Player->ViewTarget->Location - Camera).Size(),16.f);
+	// In first person the trace passes the view target, the camera sits inside it.
+	else if( Player && Player->XLevel && !Player->XLevel->SingleLineCheck(Hit,Player->ViewTarget,CameraToWorld.TransformFVector(FVector(0,0,Range)),Camera,TRACE_World | TRACE_Pawns) )
 		Distance = Max(Hit.Time * Range,16.f);
 	DOUBLE	Now = appSeconds();
 	FLOAT	Target = 1.f / Distance;
