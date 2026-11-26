@@ -114,9 +114,14 @@ void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect)
 	INT MainWidth = RenDev->DrawableWidth, MainHeight = RenDev->DrawableHeight;
 	if( InWorld && World.Color )
 	{
-		Target.NumColors	= 1;
+		Target.NumColors	= World.Extra[0] ? 1 + MET_Max : 1;
 		Target.Color[0]		= World.Samples ? World.MultisampleColor : World.Color;
 		Target.Resolve[0]	= World.Samples ? World.Color : NULL;
+		for( INT i=0; World.Extra[0] && i<MET_Max; i++ )
+		{
+			Target.Color[1 + i]		= World.Samples ? World.MultisampleExtra[i] : World.Extra[i];
+			Target.Resolve[1 + i]	= World.Samples ? World.Extra[i] : NULL;
+		}
 		Target.Depth		= World.Samples ? World.MultisampleDepth : World.Depth;
 		Target.DepthResolve	= World.Samples ? World.Depth : NULL;
 		MetalSetTarget(RenDev->Backend,&Target);
@@ -157,6 +162,7 @@ void FMetalRenderInterface::BeginWorld()
 	InWorld = 1;
 	ViewModel = WorldDrawn = 0;
 	ViewFog = FPlane(0,0,0,0);
+	View.WorldLights.Empty();
 	// The engine's clears before the world began reached the drawable.
 	if( RenDev->FrameBegun )
 	{
@@ -185,11 +191,20 @@ void FMetalRenderInterface::EndWorld()
 {
 	if( !InWorld )
 		return;
+	// Depth needs the player's projection and the level in the world target, letterboxing moves the projection off it.
+	UBOOL ViewValid = ViewModel && WorldDrawn && !Viewport->bRenderCinematics;
 	InWorld = ViewModel = 0;
 	if( !RenDev->FrameBegun )
+	{
+		View.WorldLights.Empty();
 		return;
+	}
+	FPlane Light(0,0,0,0);
+	if( ViewValid && RenDev->ContactShadows )
+		Light = View.PickShadowLight(Viewport,ViewWorldToCamera);
 	FLOAT Gamma = ParseParam(appCmdLine(),TEXT("NOGAMMA")) ? 1.f : Viewport->GetOuterUClient()->Gamma;
-	RenDev->PostProcess(Gamma);
+	RenDev->PostProcess(ViewValid,Light,Gamma);
+	View.WorldLights.Empty();
 	INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
 	MetalSetTarget(RenDev->Backend,NULL);
 	MetalClear(RenDev->Backend,0,0,0,0,0,1,1.f,Full);
@@ -220,8 +235,12 @@ void FMetalRenderInterface::SetLight(INT LightIndex,FDynamicLight* Light,FLOAT S
 	if( LightIndex >= GLSL_MAX_LIGHTS )
 		return;
 	CurrentState->LightEnabled[LightIndex] = Light != NULL;
-	if( Light )
-		CurrentState->Lights[LightIndex] = GLSLLight(Light,Scale,CurrentState->LitSphere);
+	if( !Light )
+		return;
+	// Terrain passes lights from its stack, only those an actor owns outlive the call.
+	if( InWorld && Light->Actor && Light->Actor->LightRenderData == Light )
+		View.WorldLights.AddUniqueItem(Light);
+	CurrentState->Lights[LightIndex] = GLSLLight(Light,Scale,CurrentState->LitSphere);
 }
 
 void FMetalRenderInterface::SetDistanceFog(UBOOL Enable,FLOAT FogStart,FLOAT FogEnd,FColor Color)
@@ -649,6 +668,18 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	}
 
 	MetalDraw(RenDev->Backend,&D);
+
+	// Leaves and other cutouts blended without depth are drawn again into depth where mostly opaque, so the
+	// post processing sees them. Only the perspective world's depth feeds it.
+	if( M.DepthPass && InWorld && !S->RenderTarget && Perspective )
+	{
+		FLOAT AlphaRef = Max(M.AlphaRef,0.5f);
+		PutUniform(Uniforms,P->Uniforms[MU_AlphaRef],&AlphaRef,sizeof(FLOAT));
+		D.NoColor		= 1;
+		D.Blend			= 0;
+		D.DepthWrite	= 1;
+		MetalDraw(RenDev->Backend,&D);
+	}
 
 	unguard;
 }

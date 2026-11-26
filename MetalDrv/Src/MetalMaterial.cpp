@@ -56,8 +56,8 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 	strcat(&VertexText(0),GLSLVertexShader);
 	TArray<ANSICHAR> FragmentText = ToAnsi(Fragment);
 
-	// Only the colour is drawn until the world framebuffer has the reflection and albedo targets.
-	const UINT Outputs = 1;
+	// FragColor, Reflection and Albedo. Only the world has targets for the last two, others drop them.
+	const UINT Outputs = 7;
 	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),&VertexText(0)),&FragmentText(0));
 	Hash = (Hash ^ Outputs) * 0x100000001B3ull;
 	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();

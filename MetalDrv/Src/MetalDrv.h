@@ -202,6 +202,7 @@ public:
 						ViewCameraToScreen;
 	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
 						ViewFogColor;
+	FGLSLView			View;
 
 	TArray<BYTE>		DynamicVertices;
 	INT					DynamicStride,
@@ -276,14 +277,36 @@ struct FMetalPostProgram
 	INT Slot(const ANSICHAR* Name);
 };
 
+// A texture a post processing pass draws into, made again when its size or format changes.
+struct FMetalPostTarget
+{
+	FMetalTexture*	Texture;
+	INT				Width,
+					Height,
+					Format;
+
+	FMetalPostTarget() : Texture(NULL), Width(0), Height(0), Format(0) {}
+};
+
+// What a fullscreen pass reads, by the sampler's name in GLSLPostProcess.cpp.
+struct FMetalPostInput
+{
+	const ANSICHAR*	Name;
+	FMetalTexture*	Texture;
+};
+
 // The world's target, at ResolutionScale of the drawable. With multisampling the drawing goes to separate
 // textures that are resolved into Color and Depth.
+enum EMetalExtraTarget { MET_Reflection, MET_Albedo, MET_Max };
+
 struct FMetalWorld
 {
 	FMetalTexture	*Color,
 					*Depth,
 					*MultisampleColor,
-					*MultisampleDepth;
+					*MultisampleDepth,
+					*Extra[MET_Max],			// What the env maps added and how reflective, and the colour before lighting.
+					*MultisampleExtra[MET_Max];
 	INT				Width,
 					Height,
 					Samples;
@@ -296,6 +319,10 @@ class UMetalRenderDevice : public URenderDevice
 	UBOOL	UseVSync,
 			ReduceMouseLag,
 			Antialiasing,
+			AmbientOcclusion,
+			ContactShadows,
+			ScreenSpaceReflections,
+			GlobalIllumination,
 			HeatHaze;
 	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
@@ -318,7 +345,21 @@ class UMetalRenderDevice : public URenderDevice
 	TMap<FName,BYTE>					HeatKinds;
 	FMetalBuffer*						QuadIndices;
 	FMetalWorld							World;
-	FMetalPostProgram					Composite;
+	FMetalPostProgram					Composite,
+										Occlusion,
+										OcclusionResolve,
+										Indirect,
+										Resolve;
+	FMetalPostTarget					OcclusionTarget,
+										OcclusionHistory[2],	// Occlusion averaged over frames, alternating.
+										IndirectTarget,			// Light bounced off nearby surfaces at half the world size.
+										IndirectHistory[2];
+	FMatrix								PrevWorldToCamera;
+	FPlane								PrevProj;
+	UBOOL								PrevViewValid,
+										FrameViewValid,
+										OcclusionHistoryValid,
+										IndirectHistoryValid;
 
 	UMetalRenderDevice();
 	void StaticConstructor();
@@ -344,10 +385,16 @@ class UMetalRenderDevice : public URenderDevice
 	// Without Wait an unfinished program returns 0 and its draws are skipped.
 	UBOOL ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait);
 	void StartPostProgram(FMetalPostProgram& Program,const ANSICHAR* Fragment);
-	void CreateWorld(INT Width,INT Height,INT Samples);
+	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra);
 	void DestroyWorld();
-	// Puts the world into the drawable, see GLSLCompositeFragmentShader.
-	void PostProcess(FLOAT Gamma);
+	// Puts the world into the drawable through the passes the settings and the view allow, see GLSLPostProcess.cpp.
+	void PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma);
+	// Covers Target, the drawable for NULL, with Program reading Inputs. Depth and the sun map are read nearest.
+	void DrawFullscreen(FMetalPostProgram& Program,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs);
+	void CreatePostTarget(FMetalPostTarget& Target,INT Width,INT Height,INT Format);
+	void DestroyPostTargets();
+	// Averages Input with the history of former frames, reprojected by the camera's move. Returns the result.
+	FMetalTexture* Accumulate(FMetalPostProgram& Program,FMetalPostTarget& Input,FMetalPostTarget History[2],UBOOL& Valid,INT Format,const FPlane& Proj,const FMatrix& Reproject);
 };
 
 #define AUTO_INITIALIZE_REGISTRANTS_METALDRV UMetalRenderDevice::StaticClass();

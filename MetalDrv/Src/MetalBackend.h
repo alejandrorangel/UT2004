@@ -161,7 +161,8 @@ struct FMetalDraw
 	FMetalTexture*			Textures[METAL_MAX_TEXTURES];
 	unsigned char			SamplerFlags[METAL_MAX_TEXTURES];	// EGLSLSamplerFlags bits.
 
-	bool					Blend;
+	bool					Blend,
+							NoColor;		// Only depth is written.
 	unsigned char			SrcBlend,		// In EGLSLBlend's order.
 							DstBlend;
 	bool					DepthTest,		// Less or equal, otherwise always.

@@ -16,6 +16,9 @@ UMetalRenderDevice::UMetalRenderDevice()
 	FrameCount		= 0;
 	QuadIndices		= NULL;
 	appMemzero(&World,sizeof(World));
+	PrevWorldToCamera = FMatrix::Identity;
+	PrevProj = FPlane(1,1,0,0);
+	PrevViewValid = FrameViewValid = OcclusionHistoryValid = IndirectHistoryValid = 0;
 }
 
 void UMetalRenderDevice::StaticConstructor()
@@ -24,11 +27,15 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("ReduceMouseLag"),	RF_Public)UBoolProperty(CPP_PROPERTY(ReduceMouseLag),	TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("Antialiasing"),	RF_Public)UBoolProperty(CPP_PROPERTY(Antialiasing),		TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("ResolutionScale"),	RF_Public)UIntProperty(CPP_PROPERTY(ResolutionScale),	TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("AmbientOcclusion"),RF_Public)UBoolProperty(CPP_PROPERTY(AmbientOcclusion),	TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("ContactShadows"),	RF_Public)UBoolProperty(CPP_PROPERTY(ContactShadows),	TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("ScreenSpaceReflections"),RF_Public)UBoolProperty(CPP_PROPERTY(ScreenSpaceReflections),TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("GlobalIllumination"),RF_Public)UBoolProperty(CPP_PROPERTY(GlobalIllumination),TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
 	UseVSync = 0;
 	ReduceMouseLag = 1;
-	Antialiasing = 1;
+	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = 1;
 	ResolutionScale = 100;
 	// The heat haze is a post process, which this device does not have yet.
 	HeatHaze = 0;
@@ -84,6 +91,10 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		ShaderCacheDirectory = Base + TEXT("..") PATH_SEPARATOR TEXT("ShaderCache") PATH_SEPARATOR TEXT("Metal");
 		MetalSetCacheDirectory(Backend,appToAnsi(*ShaderCacheDirectory));
 		StartPostProgram(Composite,GLSLCompositeFragmentShader);
+		StartPostProgram(Occlusion,GLSLOcclusionFragmentShader);
+		StartPostProgram(OcclusionResolve,GLSLOcclusionResolveFragmentShader);
+		StartPostProgram(Indirect,GLSLIndirectFragmentShader);
+		StartPostProgram(Resolve,GLSLResolveFragmentShader);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -102,9 +113,14 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 			MetalReleaseBuffer(QuadIndices);
 		QuadIndices = NULL;
 		DestroyWorld();
-		if( Composite.Program )
-			MetalReleaseProgram(Composite.Program);
-		Composite.Program = NULL;
+		DestroyPostTargets();
+		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve };
+		for( INT i=0; i<ARRAY_COUNT(Posts); i++ )
+		{
+			if( Posts[i]->Program )
+				MetalReleaseProgram(Posts[i]->Program);
+			Posts[i]->Program = NULL;
+		}
 		MetalDestroy(Backend);
 		Backend = NULL;
 	}
@@ -176,6 +192,9 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 
 	INT Width = 0, Height = 0;
 	FrameBegun = Backend && MetalBeginFrame(Backend,&Width,&Height);
+	// A frame that draws no world, like a loading screen, leaves the previous view outdated.
+	PrevViewValid	= FrameViewValid;
+	FrameViewValid	= 0;
 	if( FrameBegun )
 	{
 		DrawableWidth	= Width;
@@ -183,7 +202,7 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 		FrameCount++;
 		// Window resizes and the menu's settings reach the device without SetRes.
 		INT Scale = Clamp(ResolutionScale,50,100);
-		CreateWorld((Width * Scale + 99) / 100,(Height * Scale + 99) / 100,Antialiasing ? 4 : 0);
+		CreateWorld((Width * Scale + 99) / 100,(Height * Scale + 99) / 100,Antialiasing ? 4 : 0,(ScreenSpaceReflections || GlobalIllumination) ? MET_Max : 0);
 	}
 	LockedViewport = Viewport;
 	RenderInterface.Locked(Viewport);
@@ -221,9 +240,9 @@ void UMetalRenderDevice::ReadPixels(UViewport* Viewport,FColor* Pixels,UBOOL Fli
 	unguard;
 }
 
-void UMetalRenderDevice::CreateWorld(INT Width,INT Height,INT Samples)
+void UMetalRenderDevice::CreateWorld(INT Width,INT Height,INT Samples,INT Extra)
 {
-	if( World.Color && World.Width == Width && World.Height == Height && World.Samples == Samples )
+	if( World.Color && World.Width == Width && World.Height == Height && World.Samples == Samples && (World.Extra[0] != NULL) == (Extra > 0) )
 		return;
 	DestroyWorld();
 	World.Width		= Width;
@@ -236,38 +255,166 @@ void UMetalRenderDevice::CreateWorld(INT Width,INT Height,INT Samples)
 		World.MultisampleColor	= MetalCreateTarget(Backend,MPF_BGRA8,Width,Height,Samples);
 		World.MultisampleDepth	= MetalCreateTarget(Backend,MPF_Depth,Width,Height,Samples);
 	}
+	for( INT i=0; i<Extra && i<MET_Max; i++ )
+	{
+		World.Extra[i] = MetalCreateTarget(Backend,MPF_RGBA8,Width,Height,1);
+		if( Samples )
+			World.MultisampleExtra[i] = MetalCreateTarget(Backend,MPF_RGBA8,Width,Height,Samples);
+	}
 }
 
 void UMetalRenderDevice::DestroyWorld()
 {
-	FMetalTexture* Textures[] = { World.Color, World.Depth, World.MultisampleColor, World.MultisampleDepth };
+	FMetalTexture* Textures[] = { World.Color, World.Depth, World.MultisampleColor, World.MultisampleDepth, World.Extra[0], World.Extra[1], World.MultisampleExtra[0], World.MultisampleExtra[1] };
 	for( INT i=0; i<ARRAY_COUNT(Textures); i++ )
 		if( Textures[i] )
 			MetalReleaseTexture(Textures[i]);
 	appMemzero(&World,sizeof(World));
 }
 
-// As OpenGLDrv's PostProcess with every effect off: the composite reads the world, scales it to the
-// drawable and applies the gamma, so it works without OS gamma ramps and leaves the HUD and menus alone.
-void UMetalRenderDevice::PostProcess(FLOAT Gamma)
+void UMetalRenderDevice::CreatePostTarget(FMetalPostTarget& Target,INT Width,INT Height,INT Format)
+{
+	if( Target.Texture && Target.Width == Width && Target.Height == Height && Target.Format == Format )
+		return;
+	if( Target.Texture )
+		MetalReleaseTexture(Target.Texture);
+	Target.Texture	= MetalCreateTarget(Backend,(EMetalPixelFormat)Format,Width,Height,1);
+	Target.Width	= Width;
+	Target.Height	= Height;
+	Target.Format	= Format;
+}
+
+void UMetalRenderDevice::DestroyPostTargets()
+{
+	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1] };
+	for( INT i=0; i<ARRAY_COUNT(Targets); i++ )
+	{
+		if( Targets[i]->Texture )
+			MetalReleaseTexture(Targets[i]->Texture);
+		*Targets[i] = FMetalPostTarget();
+	}
+	OcclusionHistoryValid = IndirectHistoryValid = 0;
+}
+
+void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs)
+{
+	static FMetalDraw D;
+	appMemzero(&D,sizeof(D));
+	D.Program		= P.Program;
+	D.Primitive		= MP_Triangles;
+	D.Count			= 3;
+	D.Uniforms		= P.Uniforms.Num() ? &P.Uniforms(0) : NULL;
+	D.UniformSize	= P.Uniforms.Num();
+	for( INT i=0; i<NumInputs; i++ )
+	{
+		INT Slot = P.Slot(Inputs[i].Name);
+		if( Slot == INDEX_NONE || !Inputs[i].Texture )
+			continue;
+		UBOOL Nearest = strcmp(Inputs[i].Name,"Depth") == 0 || strcmp(Inputs[i].Name,"SunMap") == 0;
+		D.Textures[Slot]		= Inputs[i].Texture;
+		D.SamplerFlags[Slot]	= GSF_ClampU | GSF_ClampV | (Nearest ? GSF_Nearest : 0);
+		D.NumTextures			= Max(D.NumTextures,Slot + 1);
+	}
+	D.Viewport[2]	= Width;
+	D.Viewport[3]	= Height;
+	D.DepthFar		= 1.f;
+	if( Target )
+	{
+		FMetalTarget T;
+		appMemzero(&T,sizeof(T));
+		T.NumColors	= 1;
+		T.Color[0]	= Target;
+		MetalSetTarget(Backend,&T);
+	}
+	else
+		MetalSetTarget(Backend,NULL);
+	MetalDraw(Backend,&D);
+}
+
+FMetalTexture* UMetalRenderDevice::Accumulate(FMetalPostProgram& P,FMetalPostTarget& Input,FMetalPostTarget History[2],UBOOL& Valid,INT Format,const FPlane& Proj,const FMatrix& Reproject)
+{
+	FMetalPostTarget &Resolved = History[FrameCount & 1], &Previous = History[~FrameCount & 1];
+	for( INT i=0; i<2; i++ )
+		if( History[i].Width != Input.Width || History[i].Height != Input.Height || History[i].Format != Format )
+		{
+			CreatePostTarget(History[i],Input.Width,Input.Height,Format);
+			Valid = 0;
+		}
+	P.Set("Proj",Proj);
+	P.Set("PrevProj",PrevProj);
+	P.Set("Reproject",&Reproject.M[0][0],sizeof(FMatrix));
+	P.Set("HistoryWeight",Valid ? 0.9f : 0.f);
+	FMetalPostInput Inputs[] = { { "Frame", Input.Texture }, { "History", Previous.Texture }, { "Depth", World.Depth } };
+	DrawFullscreen(P,Resolved.Texture,Resolved.Width,Resolved.Height,Inputs,ARRAY_COUNT(Inputs));
+	Valid = 1;
+	return Resolved.Texture;
+}
+
+// As OpenGLDrv's PostProcess, with the passes ported so far: ambient occlusion and contact shadows from the
+// depth, then the composite, which scales the world to the drawable and applies the gamma, so it works
+// without OS gamma ramps and leaves the HUD and menus alone.
+void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma)
 {
 	guard(UMetalRenderDevice::PostProcess);
 
-	FMetalPostProgram& P = Composite;
-	if( !P.Program || MetalProgramReady(P.Program,1) != 1 )
-		return;
+	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve };
+	for( INT i=0; i<ARRAY_COUNT(Needed); i++ )
+		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 )
+			return;
 	FMetalRenderInterface&	RI = RenderInterface;
-	const FMatrix&			CameraToScreen = RI.ViewCameraToScreen;
+	FMatrix					CameraToScreen = RI.ViewCameraToScreen,
+							WorldToCamera = RI.ViewWorldToCamera,
+							Reproject = WorldToCamera.Inverse() * PrevWorldToCamera;
 	FPlane	Proj(CameraToScreen.M[0][0] ? 1.f / CameraToScreen.M[0][0] : 1.f,CameraToScreen.M[1][1] ? 1.f / CameraToScreen.M[1][1] : 1.f,CameraToScreen.M[2][2],CameraToScreen.M[3][2]);
-	FVector	Up = RI.ViewWorldToCamera.TransformNormal(FVector(0,0,1)).SafeNormal();
-	FPlane	Params(1.f / Max(Gamma,0.1f),0.f,0.f,0.f);
+	UBOOL	DepthPasses = ViewValid && (AmbientOcclusion || ContactShadows),
+			Reflections = ViewValid && ScreenSpaceReflections && World.Extra[MET_Reflection],
+			Bounce = ViewValid && GlobalIllumination && World.Extra[MET_Albedo];
+	FVector	Up = WorldToCamera.TransformNormal(FVector(0,0,1)).SafeNormal();
+	FPlane	ViewFog = RenderInterface.ViewFog;
+	ViewFog.W = 0.f;
+
+	FMetalTexture* OcclusionTexture = World.Color;
+	if( DepthPasses )
+	{
+		CreatePostTarget(OcclusionTarget,(World.Width + 1) / 2,(World.Height + 1) / 2,MPF_RG8);
+		FPlane Strength(AmbientOcclusion ? 1.f : 0.f,ContactShadows ? 0.6f : 0.f,0.f,0.f);
+		Occlusion.Set("Proj",Proj);
+		Occlusion.Set("Light",Light);
+		Occlusion.Set("Strength",&Strength.X,2 * sizeof(FLOAT));
+		Occlusion.Set("FrameIndex",(FLOAT)(FrameCount & 1023));
+		FMetalPostInput Inputs[] = { { "Depth", World.Depth } };
+		DrawFullscreen(Occlusion,OcclusionTarget.Texture,OcclusionTarget.Width,OcclusionTarget.Height,Inputs,ARRAY_COUNT(Inputs));
+		OcclusionTexture = Accumulate(OcclusionResolve,OcclusionTarget,OcclusionHistory,OcclusionHistoryValid,MPF_RGBA8,Proj,Reproject);
+	}
+	else
+		OcclusionHistoryValid = 0;
+
+	FMetalTexture* IndirectTexture = World.Color;
+	if( Bounce )
+	{
+		// Ten bits would clip bright glows, and the history would leave dim haze stuck a few steps off.
+		CreatePostTarget(IndirectTarget,(World.Width + 1) / 2,(World.Height + 1) / 2,MPF_RG11B10F);
+		Indirect.Set("Proj",Proj);
+		Indirect.Set("FrameIndex",(FLOAT)(FrameCount & 1023));
+		Indirect.Set("Up",&Up.X,sizeof(FVector));
+		Indirect.Set("Fog",ViewFog);
+		Indirect.Set("FogColor",&RI.ViewFogColor.X,sizeof(FVector));
+		FMetalPostInput Inputs[] = { { "Frame", World.Color }, { "Depth", World.Depth } };
+		DrawFullscreen(Indirect,IndirectTarget.Texture,IndirectTarget.Width,IndirectTarget.Height,Inputs,ARRAY_COUNT(Inputs));
+		IndirectTexture = Accumulate(Resolve,IndirectTarget,IndirectHistory,IndirectHistoryValid,MPF_RG11B10F,Proj,Reproject);
+	}
+	else
+		IndirectHistoryValid = 0;
+	FrameViewValid = ViewValid;
+
+	FPlane	Params(1.f / Max(Gamma,0.1f),DepthPasses ? 1.f : 0.f,Bounce ? 1.f : 0.f,Reflections ? 1.f : 0.f);
 	FVector	Focus(0.f,0.f,0.01f * World.Height);
 	DWORD	Seed = FrameCount;
-	FPlane	Fog = RI.ViewFog;
-	Fog.W = 0.f;
+	FPlane	Fog = ViewFog;
 	FPlane	Haze(0.f,(FLOAT)fmod(appSeconds(),1024.0),0.f,0.f);
 	FPlane	Blasts[2 * HEAT_BLASTS];
 	appMemzero(Blasts,sizeof(Blasts));
+	FMetalPostProgram& P = Composite;
 	P.Set("Proj",Proj);
 	P.Set("Params",Params);
 	P.Set("Focus",&Focus.X,sizeof(FVector));
@@ -278,34 +425,23 @@ void UMetalRenderDevice::PostProcess(FLOAT Gamma)
 	P.Set("FogColor",&RI.ViewFogColor.X,sizeof(FVector));
 	P.Set("Haze",&Haze.X,2 * sizeof(FLOAT));
 	P.Set("Blasts",Blasts,sizeof(Blasts));
-	P.Set("Reproject",&FMatrix::Identity.M[0][0],sizeof(FMatrix));
-	P.Set("PrevProj",Proj);
+	P.Set("Reproject",&Reproject.M[0][0],sizeof(FMatrix));
+	P.Set("PrevProj",PrevProj);
 	P.Set("Motion",0.f);
-
-	static FMetalDraw D;
-	appMemzero(&D,sizeof(D));
-	D.Program		= P.Program;
-	D.Primitive		= MP_Triangles;
-	D.Count			= 3;
-	D.Uniforms		= P.Uniforms.Num() ? &P.Uniforms(0) : NULL;
-	D.UniformSize	= P.Uniforms.Num();
 	// Disabled inputs still get a valid texture, their weight is zero.
-	static const ANSICHAR* Inputs[] = { "Frame", "Occlusion", "Reflection", "Scattering", "Indirect", "Albedo", "Depth" };
-	for( INT i=0; i<ARRAY_COUNT(Inputs); i++ )
+	FMetalPostInput Inputs[] =
 	{
-		INT Slot = P.Slot(Inputs[i]);
-		if( Slot == INDEX_NONE )
-			continue;
-		UBOOL IsDepth = i == ARRAY_COUNT(Inputs) - 1;
-		D.Textures[Slot]		= IsDepth ? World.Depth : World.Color;
-		D.SamplerFlags[Slot]	= GSF_ClampU | GSF_ClampV | (IsDepth ? GSF_Nearest : 0);
-		D.NumTextures			= Max(D.NumTextures,Slot + 1);
+		{ "Frame", World.Color }, { "Occlusion", OcclusionTexture }, { "Depth", World.Depth },
+		{ "Reflection", World.Extra[MET_Reflection] ? World.Extra[MET_Reflection] : World.Color },
+		{ "Scattering", World.Color }, { "Indirect", IndirectTexture },
+		{ "Albedo", World.Extra[MET_Albedo] ? World.Extra[MET_Albedo] : World.Color },
+	};
+	DrawFullscreen(P,NULL,DrawableWidth,DrawableHeight,Inputs,ARRAY_COUNT(Inputs));
+	if( ViewValid )
+	{
+		PrevWorldToCamera	= WorldToCamera;
+		PrevProj			= Proj;
 	}
-	D.Viewport[2]	= DrawableWidth;
-	D.Viewport[3]	= DrawableHeight;
-	D.DepthFar		= 1.f;
-	MetalSetTarget(Backend,NULL);
-	MetalDraw(Backend,&D);
 
 	unguard;
 }

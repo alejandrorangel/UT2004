@@ -735,7 +735,8 @@ struct FPipelineKey
 	FMetalVertexAttribute	Attributes[METAL_MAX_ATTRIBUTES];
 	int						Strides[METAL_MAX_STREAMS];
 	unsigned short			PerInstance;
-	bool					Blend;
+	bool					Blend,
+							NoColor;
 	unsigned char			SrcBlend,
 							DstBlend;
 	FMetalFormats			Formats;
@@ -756,6 +757,7 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 			Key.PerInstance |= 1 << i;
 	}
 	Key.Blend		= D->Blend;
+	Key.NoColor		= D->NoColor;
 	Key.SrcBlend	= D->Blend ? D->SrcBlend : 0;
 	Key.DstBlend	= D->Blend ? D->DstBlend : 0;
 	Key.Formats		= B->Formats;
@@ -810,6 +812,8 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 		{
 			MTLRenderPipelineColorAttachmentDescriptor* Color = Desc.colorAttachments[i];
 			Color.pixelFormat = Key.Formats.Color[i];
+			if( Key.NoColor )
+				Color.writeMask = MTLColorWriteMaskNone;
 			if( Key.Blend && Color.pixelFormat != MTLPixelFormatInvalid )
 			{
 				Color.blendingEnabled				= YES;
