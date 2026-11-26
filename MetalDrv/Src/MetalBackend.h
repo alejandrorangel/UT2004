@@ -65,6 +65,9 @@ enum EMetalPixelFormat
 	MPF_RG11B10F,
 	MPF_RGB10A2,
 	MPF_Depth,
+	// Uploaded from floats with MetalUploadFloats.
+	MPF_R16F,
+	MPF_R32F,
 };
 
 FMetalTexture* MetalCreateTexture(FMetalBackend* B,bool Cube,EMetalPixelFormat Format,int Width,int Height,int NumMips);
@@ -85,6 +88,8 @@ struct FMetalTarget
 void MetalSetTarget(FMetalBackend* B,const FMetalTarget* Target);
 // Writes a mip of a face, 0 to 5 for a cube. Pitch is the bytes per row, or per row of blocks.
 void MetalUploadTexture(FMetalTexture* Texture,int Face,int Mip,int X,int Y,int Width,int Height,const void* Data,int Pitch);
+// Writes floats into a one channel float texture, converting them for MPF_R16F.
+void MetalUploadFloats(FMetalTexture* Texture,int X,int Y,int Width,int Height,const float* Data);
 void MetalReleaseTexture(FMetalTexture* Texture);
 
 // Where the translated shaders and the binary archive of pipeline states are kept between runs.

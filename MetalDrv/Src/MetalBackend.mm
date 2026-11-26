@@ -468,6 +468,8 @@ static MTLPixelFormat PixelFormat(int Format)
 	case MPF_RG11B10F:	return MTLPixelFormatRG11B10Float;
 	case MPF_RGB10A2:	return MTLPixelFormatRGB10A2Unorm;
 	case MPF_Depth:		return MTLPixelFormatDepth32Float;
+	case MPF_R16F:		return MTLPixelFormatR16Float;
+	case MPF_R32F:		return MTLPixelFormatR32Float;
 	default:			return MTLPixelFormatBGRA8Unorm;
 	}
 }
@@ -508,6 +510,19 @@ void MetalUploadTexture(FMetalTexture* Texture,int Face,int Mip,int X,int Y,int 
 {
 	int Rows = Texture->Format == MPF_BGRA8 ? Height : (Height + 3) / 4;
 	[Texture->Texture replaceRegion:MTLRegionMake2D(X,Y,Width,Height) mipmapLevel:Mip slice:Face withBytes:Data bytesPerRow:Pitch bytesPerImage:(NSUInteger)Pitch * Rows];
+}
+
+void MetalUploadFloats(FMetalTexture* Texture,int X,int Y,int Width,int Height,const float* Data)
+{
+	if( Texture->Format == MPF_R32F )
+	{
+		[Texture->Texture replaceRegion:MTLRegionMake2D(X,Y,Width,Height) mipmapLevel:0 withBytes:Data bytesPerRow:Width * sizeof(float)];
+		return;
+	}
+	std::vector<__fp16> Half(Width * Height);
+	for( size_t i=0; i<Half.size(); i++ )
+		Half[i] = (__fp16)Data[i];
+	[Texture->Texture replaceRegion:MTLRegionMake2D(X,Y,Width,Height) mipmapLevel:0 withBytes:Half.data() bytesPerRow:Width * sizeof(__fp16)];
 }
 
 void MetalReleaseTexture(FMetalTexture* Texture)
@@ -646,11 +661,12 @@ FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const c
 			{
 				// The OS keeps compiled functions by their source, later runs find them there.
 				MTLCompileOptions* Options = [MTLCompileOptions new];
-				// GL's precision, fast math changes the results of the fog and lighting.
+				// ANGLE leaves Metal's fast math on, so OpenGLDrv on a Mac looks like this. Relaxed is as fast here and keeps
+				// NaN and infinity, which the fog's far distances reach. Safe math took twice as long for the whole chain.
 				if( @available(macOS 15.0,*) )
-					Options.mathMode = MTLMathModeSafe;
+					Options.mathMode = MTLMathModeRelaxed;
 				else
-					Options.fastMathEnabled = NO;
+					Options.fastMathEnabled = YES;
 				id<MTLFunction> Functions[2];
 				for( int i=0; Ok && i<2; i++ )
 				{

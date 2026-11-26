@@ -18,7 +18,8 @@ UMetalRenderDevice::UMetalRenderDevice()
 	appMemzero(&World,sizeof(World));
 	PrevWorldToCamera = FMatrix::Identity;
 	PrevProj = FPlane(1,1,0,0);
-	PrevViewValid = FrameViewValid = OcclusionHistoryValid = IndirectHistoryValid = 0;
+	PrevViewValid = FrameViewValid = OcclusionHistoryValid = IndirectHistoryValid = ScatterHistoryValid = 0;
+	ShadowAtlas = SunShadow = NULL;
 }
 
 void UMetalRenderDevice::StaticConstructor()
@@ -31,11 +32,12 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("ContactShadows"),	RF_Public)UBoolProperty(CPP_PROPERTY(ContactShadows),	TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("ScreenSpaceReflections"),RF_Public)UBoolProperty(CPP_PROPERTY(ScreenSpaceReflections),TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("GlobalIllumination"),RF_Public)UBoolProperty(CPP_PROPERTY(GlobalIllumination),TEXT("Options"),CPF_Config);
+	new(GetClass(),TEXT("VolumetricFog"),	RF_Public)UBoolProperty(CPP_PROPERTY(VolumetricFog),	TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
 	UseVSync = 0;
 	ReduceMouseLag = 1;
-	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = 1;
+	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = 1;
 	ResolutionScale = 100;
 	// The heat haze is a post process, which this device does not have yet.
 	HeatHaze = 0;
@@ -95,6 +97,7 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		StartPostProgram(OcclusionResolve,GLSLOcclusionResolveFragmentShader);
 		StartPostProgram(Indirect,GLSLIndirectFragmentShader);
 		StartPostProgram(Resolve,GLSLResolveFragmentShader);
+		StartPostProgram(Volumetric,GLSLVolumetricFragmentShader);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -114,7 +117,13 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 		QuadIndices = NULL;
 		DestroyWorld();
 		DestroyPostTargets();
-		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve };
+		if( ShadowAtlas )
+			MetalReleaseTexture(ShadowAtlas);
+		if( SunShadow )
+			MetalReleaseTexture(SunShadow);
+		ShadowAtlas = SunShadow = NULL;
+		FlushShadows();
+		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric };
 		for( INT i=0; i<ARRAY_COUNT(Posts); i++ )
 		{
 			if( Posts[i]->Program )
@@ -286,14 +295,50 @@ void UMetalRenderDevice::CreatePostTarget(FMetalPostTarget& Target,INT Width,INT
 
 void UMetalRenderDevice::DestroyPostTargets()
 {
-	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1] };
+	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1],
+		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1] };
 	for( INT i=0; i<ARRAY_COUNT(Targets); i++ )
 	{
 		if( Targets[i]->Texture )
 			MetalReleaseTexture(Targets[i]->Texture);
 		*Targets[i] = FMetalPostTarget();
 	}
-	OcclusionHistoryValid = IndirectHistoryValid = 0;
+	OcclusionHistoryValid = IndirectHistoryValid = ScatterHistoryValid = 0;
+}
+
+void UMetalRenderDevice::FlushShadows()
+{
+	Fog.Flush();
+	OcclusionHistoryValid = ScatterHistoryValid = IndirectHistoryValid = 0;
+}
+
+void UMetalRenderDevice::UploadShadowRow(INT X,INT Y,const FLOAT* Row)
+{
+	MetalUploadFloats(ShadowAtlas,X,Y,FOG_TILE,1,Row);
+}
+
+void UMetalRenderDevice::UploadSunMap(const FLOAT* Texels)
+{
+	MetalUploadFloats(SunShadow,0,0,FOG_SUN_SIZE,FOG_SUN_SIZE,Texels);
+}
+
+const FGLSLFogLights* UMetalRenderDevice::PickFogLights(UViewport* Viewport,const FMatrix& ViewWorldToCamera,const FMatrix& ViewCameraToScreen,const FPlane& ViewFog)
+{
+	if( !ShadowAtlas )
+	{
+		const INT Size = FOG_ATLAS_TILES * FOG_TILE;
+		ShadowAtlas = MetalCreateTexture(Backend,0,MPF_R16F,Size,Size,1);
+		// Unfinished tiles are sampled with no weight, they must not hold NaNs.
+		TArray<FLOAT> Clear;
+		Clear.Add(Size * Size);
+		for( INT i=0; i<Clear.Num(); i++ )
+			Clear(i) = 1.f;
+		MetalUploadFloats(ShadowAtlas,0,0,Size,Size,&Clear(0));
+		// Positions along the sun's axis need full precision, the shader fetches texels unfiltered.
+		SunShadow = MetalCreateTexture(Backend,0,MPF_R32F,FOG_SUN_SIZE,FOG_SUN_SIZE,1);
+		MetalUploadFloats(SunShadow,0,0,FOG_SUN_SIZE,FOG_SUN_SIZE,Fog.SunTexels);
+	}
+	return Fog.PickFogLights(*this,Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog);
 }
 
 void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs)
@@ -353,11 +398,11 @@ FMetalTexture* UMetalRenderDevice::Accumulate(FMetalPostProgram& P,FMetalPostTar
 // As OpenGLDrv's PostProcess, with the passes ported so far: ambient occlusion and contact shadows from the
 // depth, then the composite, which scales the world to the drawable and applies the gamma, so it works
 // without OS gamma ramps and leaves the HUD and menus alone.
-void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma)
+void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,const FGLSLFogLights* FogLights)
 {
 	guard(UMetalRenderDevice::PostProcess);
 
-	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve };
+	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric };
 	for( INT i=0; i<ARRAY_COUNT(Needed); i++ )
 		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 )
 			return;
@@ -371,7 +416,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 			Bounce = ViewValid && GlobalIllumination && World.Extra[MET_Albedo];
 	FVector	Up = WorldToCamera.TransformNormal(FVector(0,0,1)).SafeNormal();
 	FPlane	ViewFog = RenderInterface.ViewFog;
-	ViewFog.W = 0.f;
+	ViewFog.W = VolumetricFog ? 1.f : 0.f;
 
 	FMetalTexture* OcclusionTexture = World.Color;
 	if( DepthPasses )
@@ -405,6 +450,26 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	}
 	else
 		IndirectHistoryValid = 0;
+
+	if( FogLights )
+	{
+		static const ANSICHAR* Names[] = { "Sun", "SunColor", "SunU", "SunV", "SunAxis", "Fog" };
+		CreatePostTarget(ScatteringTarget,(World.Width + 1) / 2,(World.Height + 1) / 2,MPF_RG11B10F);
+		Volumetric.Set("Proj",Proj);
+		Volumetric.Set("NumLights",&FogLights->NumLights,sizeof(INT));
+		Volumetric.Set("FrameIndex",(FLOAT)(FrameCount & 1023));
+		Volumetric.Set("View",&WorldToCamera.M[0][0],sizeof(FMatrix));
+		Volumetric.Set("LightPosition",FogLights->Position,sizeof(FogLights->Position));
+		Volumetric.Set("LightColor",FogLights->Color,sizeof(FogLights->Color));
+		Volumetric.Set("LightSpot",FogLights->Spot,sizeof(FogLights->Spot));
+		for( INT i=0; i<ARRAY_COUNT(Names); i++ )
+			Volumetric.Set(Names[i],(&FogLights->Sun)[i]);
+		FMetalPostInput Inputs[] = { { "Atlas", ShadowAtlas }, { "SunMap", SunShadow }, { "Depth", World.Depth } };
+		DrawFullscreen(Volumetric,ScatteringTarget.Texture,ScatteringTarget.Width,ScatteringTarget.Height,Inputs,ARRAY_COUNT(Inputs));
+	}
+	else
+		ScatterHistoryValid = 0;
+	FMetalTexture* ScatterTexture = FogLights ? Accumulate(Resolve,ScatteringTarget,ScatterHistory,ScatterHistoryValid,MPF_RG11B10F,Proj,Reproject) : World.Color;
 	FrameViewValid = ViewValid;
 
 	FPlane	Params(1.f / Max(Gamma,0.1f),DepthPasses ? 1.f : 0.f,Bounce ? 1.f : 0.f,Reflections ? 1.f : 0.f);
@@ -419,7 +484,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	P.Set("Params",Params);
 	P.Set("Focus",&Focus.X,sizeof(FVector));
 	P.Set("Seed",&Seed,sizeof(Seed));
-	P.Set("Volumetric",0.f);
+	P.Set("Volumetric",FogLights ? 1.f : 0.f);
 	P.Set("Up",&Up.X,sizeof(FVector));
 	P.Set("Fog",Fog);
 	P.Set("FogColor",&RI.ViewFogColor.X,sizeof(FVector));
@@ -433,7 +498,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	{
 		{ "Frame", World.Color }, { "Occlusion", OcclusionTexture }, { "Depth", World.Depth },
 		{ "Reflection", World.Extra[MET_Reflection] ? World.Extra[MET_Reflection] : World.Color },
-		{ "Scattering", World.Color }, { "Indirect", IndirectTexture },
+		{ "Scattering", ScatterTexture }, { "Indirect", IndirectTexture },
 		{ "Albedo", World.Extra[MET_Albedo] ? World.Extra[MET_Albedo] : World.Color },
 	};
 	DrawFullscreen(P,NULL,DrawableWidth,DrawableHeight,Inputs,ARRAY_COUNT(Inputs));

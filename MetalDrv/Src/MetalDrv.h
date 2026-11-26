@@ -312,7 +312,7 @@ struct FMetalWorld
 					Samples;
 };
 
-class UMetalRenderDevice : public URenderDevice
+class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 {
 	DECLARE_CLASS(UMetalRenderDevice,URenderDevice,CLASS_Config,MetalDrv)
 
@@ -323,6 +323,7 @@ class UMetalRenderDevice : public URenderDevice
 			ContactShadows,
 			ScreenSpaceReflections,
 			GlobalIllumination,
+			VolumetricFog,
 			HeatHaze;
 	INT		ResolutionScale;	// Percent of the drawable the world renders at.
 	// Retail render devices have this setting and server packages read it.
@@ -349,17 +350,24 @@ class UMetalRenderDevice : public URenderDevice
 										Occlusion,
 										OcclusionResolve,
 										Indirect,
-										Resolve;
+										Resolve,
+										Volumetric;
 	FMetalPostTarget					OcclusionTarget,
 										OcclusionHistory[2],	// Occlusion averaged over frames, alternating.
 										IndirectTarget,			// Light bounced off nearby surfaces at half the world size.
-										IndirectHistory[2];
+										IndirectHistory[2],
+										ScatteringTarget,		// Light scattered by the fog at half the world size.
+										ScatterHistory[2];
+	FGLSLFog							Fog;
+	FMetalTexture						*ShadowAtlas,			// Distance maps of static lights, as fractions of their radius.
+										*SunShadow;				// Where the sun's shadow begins along its axis, world anchored and wrapping.
 	FMatrix								PrevWorldToCamera;
 	FPlane								PrevProj;
 	UBOOL								PrevViewValid,
 										FrameViewValid,
 										OcclusionHistoryValid,
-										IndirectHistoryValid;
+										IndirectHistoryValid,
+										ScatterHistoryValid;
 
 	UMetalRenderDevice();
 	void StaticConstructor();
@@ -388,7 +396,13 @@ class UMetalRenderDevice : public URenderDevice
 	void CreateWorld(INT Width,INT Height,INT Samples,INT Extra);
 	void DestroyWorld();
 	// Puts the world into the drawable through the passes the settings and the view allow, see GLSLPostProcess.cpp.
-	void PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma);
+	void PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT Gamma,const FGLSLFogLights* FogLights);
+	// FGLSLFogHost interface.
+	virtual void FlushShadows();
+	virtual void UploadShadowRow(INT X,INT Y,const FLOAT* Row);
+	virtual void UploadSunMap(const FLOAT* Texels);
+	// Makes the shadow textures on first use.
+	const FGLSLFogLights* PickFogLights(UViewport* Viewport,const FMatrix& ViewWorldToCamera,const FMatrix& ViewCameraToScreen,const FPlane& ViewFog);
 	// Covers Target, the drawable for NULL, with Program reading Inputs. Depth and the sun map are read nearest.
 	void DrawFullscreen(FMetalPostProgram& Program,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs);
 	void CreatePostTarget(FMetalPostTarget& Target,INT Width,INT Height,INT Format);

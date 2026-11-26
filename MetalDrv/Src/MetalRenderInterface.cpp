@@ -203,7 +203,7 @@ void FMetalRenderInterface::EndWorld()
 	if( ViewValid && RenDev->ContactShadows )
 		Light = View.PickShadowLight(Viewport,ViewWorldToCamera);
 	FLOAT Gamma = ParseParam(appCmdLine(),TEXT("NOGAMMA")) ? 1.f : Viewport->GetOuterUClient()->Gamma;
-	RenDev->PostProcess(ViewValid,Light,Gamma);
+	RenDev->PostProcess(ViewValid,Light,Gamma,ViewValid && RenDev->VolumetricFog ? RenDev->PickFogLights(Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog) : NULL);
 	View.WorldLights.Empty();
 	INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
 	MetalSetTarget(RenDev->Backend,NULL);
