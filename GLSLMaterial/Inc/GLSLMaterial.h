@@ -174,6 +174,65 @@ public:
 	FProbe FindProbe(UViewport* Viewport,const FMatrix& LocalToWorld,UBOOL ViewModel);
 };
 
+// What the volumetric fog pass needs from the CPU. Positions and directions are in camera space.
+struct FGLSLFogLights
+{
+	INT		NumLights;
+	FPlane	Position[FOG_LIGHTS],	// W is the radius.
+			Color[FOG_LIGHTS],		// W is the atlas tile, -1 for none.
+			Spot[FOG_LIGHTS],		// W is the cone sine, -1 for a point light.
+			Sun,					// Toward the sun, W 1 if there is one.
+			SunColor,
+			SunU,					// The sun map's axes in texels and the boundary axis in units, W their value at the camera.
+			SunV,
+			SunAxis,
+			Fog;					// Start, end, enabled and the scattering density.
+};
+
+// The device's side of the fog's shadows. It keeps the Atlas, FOG_ATLAS_TILES * FOG_TILE square, which
+// starts out at 1, and the SunMap, FOG_SUN_SIZE square at full float precision.
+class FGLSLFogHost
+{
+public:
+	// Calls FGLSLFog::Flush, and drops what else belongs to the level, like the post processing's history.
+	virtual void FlushShadows() = 0;
+	virtual void UploadShadowRow(INT X,INT Y,const FLOAT* Row) = 0;	// FOG_TILE texels of the atlas.
+	virtual void UploadSunMap(const FLOAT* Texels) = 0;				// The whole sun map.
+};
+
+// The lights the volumetric fog scatters and their shadows, traced a little each frame. Static lights
+// keep their atlas tile while they are among the recently used, the sun map follows the camera.
+class FGLSLFog
+{
+public:
+	struct FShadowTile
+	{
+		AActor*	Light;		// Only compared.
+		FVector	Position;
+		FLOAT	Radius;
+		INT		Rows;		// Traced so far, the tile is used once all are.
+		DOUBLE	Used;
+	};
+	FGLSLFogLights		FogLights;
+	TMap<AActor*,FLOAT>	FogFades;
+	DOUBLE				FogTime;
+	FShadowTile			ShadowTiles[FOG_ATLAS_TILES * FOG_ATLAS_TILES];
+	ULevel*				ShadowLevel;		// Only compared.
+	FVector				SunDirection;
+	INT					SunCells[FOG_SUN_SIZE * FOG_SUN_SIZE][2];
+	UBOOL				SunPending[FOG_SUN_SIZE * FOG_SUN_SIZE];
+	FLOAT				SunTexels[FOG_SUN_SIZE * FOG_SUN_SIZE];
+
+	FGLSLFog();
+	void Flush();
+	// The sun and the FOG_LIGHTS lights that matter most to the view, and a little more of their shadows traced.
+	const FGLSLFogLights* PickFogLights(FGLSLFogHost& Host,UViewport* Viewport,const FMatrix& ViewWorldToCamera,const FMatrix& ViewCameraToScreen,const FPlane& ViewFog);
+
+private:
+	FLOAT TraceSunCell(ULevel* Level,INT I,INT J,FLOAT CameraS);
+	void TraceShadows(FGLSLFogHost& Host,ULevel* Level,const FVector& Camera);
+};
+
 // The device's render state the program depends on.
 struct FGLSLMaterialInput
 {

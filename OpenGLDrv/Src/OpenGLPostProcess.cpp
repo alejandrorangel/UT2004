@@ -36,7 +36,7 @@ UBOOL UOpenGLRenderDevice::InitPostProcess(GLuint VertexShader)
 	return 1;
 }
 
-void UOpenGLRenderDevice::PostProcess(UBOOL ViewValid,const FMatrix& CameraToScreen,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FOpenGLFogLights* Fog,const FPlane* Blasts)
+void UOpenGLRenderDevice::PostProcess(UBOOL ViewValid,const FMatrix& CameraToScreen,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FGLSLFogLights* Fog,const FPlane* Blasts)
 {
 	FPlane	Proj(1.f / CameraToScreen.M[0][0],1.f / CameraToScreen.M[1][1],CameraToScreen.M[2][2],CameraToScreen.M[3][2]);
 	UBOOL	DepthPasses = ViewValid && (AmbientOcclusion || ContactShadows),

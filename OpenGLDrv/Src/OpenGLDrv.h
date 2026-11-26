@@ -147,21 +147,6 @@ struct FOpenGLMaterialState : public FGLSLMaterialState
 	void Reset();
 };
 
-// What the volumetric fog pass needs from the CPU. Positions and directions are in camera space.
-struct FOpenGLFogLights
-{
-	INT		NumLights;
-	FPlane	Position[FOG_LIGHTS],	// W is the radius.
-			Color[FOG_LIGHTS],		// W is the atlas tile, -1 for none.
-			Spot[FOG_LIGHTS],		// W is the cone sine, -1 for a point light.
-			Sun,					// Toward the sun, W 1 if there is one.
-			SunColor,
-			SunU,					// The sun map's axes in texels and the boundary axis in units, W their value at the camera.
-			SunV,
-			SunAxis,
-			Fog;					// Start, end, enabled and the scattering density.
-};
-
 struct FOpenGLStream
 {
 	GLuint				Buffer;
@@ -239,9 +224,6 @@ public:
 	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
 						ViewFogColor;
 	FVector				FogUp;
-	FOpenGLFogLights	FogLights;
-	TMap<AActor*,FLOAT>	FogFades;
-	DOUBLE				FogTime;
 
 	TArray<BYTE>		DynamicVertices;
 	INT					DynamicStride,
@@ -314,9 +296,6 @@ private:
 	void SetQuadIndexBuffer(INT BaseVertexIndex);
 	void Commit();
 	UBOOL CompileMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial);
-	const FOpenGLFogLights* PickFogLights();
-	void TraceShadows(ULevel* Level,const FVector& Camera);
-	FLOAT TraceSunCell(ULevel* Level,INT I,INT J,FLOAT CameraS);
 };
 
 enum EOpenGLExtraTarget { EXTRA_Reflection, EXTRA_Albedo };
@@ -342,7 +321,7 @@ struct FOpenGLFramebuffer
 	GLuint DrawFramebuffer() const { return Samples ? MultisampleFramebuffer : Framebuffer; }
 };
 
-class UOpenGLRenderDevice : public URenderDevice
+class UOpenGLRenderDevice : public URenderDevice, public FGLSLFogHost
 {
 	DECLARE_CLASS(UOpenGLRenderDevice,URenderDevice,CLASS_Config,OpenGLDrv)
 
@@ -417,22 +396,6 @@ class UOpenGLRenderDevice : public URenderDevice
 						Overlay;				// Labels drawn within the world, laid over it after the post processing.
 	DWORD				FrameCount;
 
-	// The volumetric shadows are traced against the level's collision a little each frame. Static lights
-	// keep their tile while they are among the recently used, the sun map follows the camera.
-	struct FShadowTile
-	{
-		AActor*	Light;		// Only compared.
-		FVector	Position;
-		FLOAT	Radius;
-		INT		Rows;		// Traced so far, the tile is used once all are.
-		DOUBLE	Used;
-	};
-	FShadowTile			ShadowTiles[FOG_ATLAS_TILES * FOG_ATLAS_TILES];
-	ULevel*				ShadowLevel;		// Only compared.
-	FVector				SunDirection;
-	INT					SunCells[FOG_SUN_SIZE * FOG_SUN_SIZE][2];
-	UBOOL				SunPending[FOG_SUN_SIZE * FOG_SUN_SIZE];
-	FLOAT				SunTexels[FOG_SUN_SIZE * FOG_SUN_SIZE];
 	FMatrix				PrevWorldToCamera;
 	FPlane				PrevProj;
 	UBOOL				PrevViewValid,
@@ -512,8 +475,14 @@ class UOpenGLRenderDevice : public URenderDevice
 	// Covers the framebuffer with Program. Unit 2 is the depth texture, the others sample linearly.
 	// Over lays premultiplied alpha over.
 	void DrawFullscreen(GLuint Program,GLuint Framebuffer,INT Width,INT Height,GLuint Texture0,GLuint Texture1 = 0,GLuint Depth = 0,UBOOL Over = 0,GLuint Texture3 = 0,GLuint Texture4 = 0,GLuint Texture5 = 0,GLuint Texture6 = 0);
-	void PostProcess(UBOOL ViewValid,const FMatrix& CameraToScreen,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FOpenGLFogLights* Fog,const FPlane* Blasts);
-	void FlushShadows();
+	void PostProcess(UBOOL ViewValid,const FMatrix& CameraToScreen,const FPlane& Light,FLOAT Gamma,FLOAT FocusDistance,const FGLSLFogLights* Fog,const FPlane* Blasts);
+	FGLSLFog			Fog;
+	// FGLSLFogHost interface.
+	virtual void FlushShadows();
+	virtual void UploadShadowRow(INT X,INT Y,const FLOAT* Row);
+	virtual void UploadSunMap(const FLOAT* Texels);
+	// Makes the shadow textures on first use.
+	const FGLSLFogLights* PickFogLights(UViewport* Viewport,const FMatrix& ViewWorldToCamera,const FMatrix& ViewCameraToScreen,const FPlane& ViewFog);
 	void CreateFramebuffer(FOpenGLFramebuffer& F,INT Width,INT Height,INT Samples,GLenum Format = GL_RGBA8,UBOOL HasDepth = 1,INT Extra = 0);
 	GLuint Accumulate(GLuint Program,FOpenGLFramebuffer& Input,FOpenGLFramebuffer History[2],UBOOL& Valid,GLenum Format,const FPlane& Proj,const FMatrix& Reproject);
 

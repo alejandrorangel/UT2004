@@ -4,7 +4,7 @@
 #include "OpenGLDrv.h"
 
 FOpenGLRenderInterface::FOpenGLRenderInterface(UOpenGLRenderDevice* InRenDev)
-:	RenDev(InRenDev), Viewport(NULL), SavedStateIndex(0), PrecacheMode(PRECACHE_All), ViewFog(0,0,0,0), FogUp(0,0,1), FogTime(0.0), DynamicStride(0), DynamicSize(0), DynamicComponents(0), DynamicIndices(NULL), DynamicIndicesFirst(0)
+:	RenDev(InRenDev), Viewport(NULL), SavedStateIndex(0), PrecacheMode(PRECACHE_All), ViewFog(0,0,0,0), FogUp(0,0,1), DynamicStride(0), DynamicSize(0), DynamicComponents(0), DynamicIndices(NULL), DynamicIndicesFirst(0)
 {
 	CurrentState = &SavedStates[0];
 	FSavedState& S = *CurrentState;
@@ -194,7 +194,7 @@ void FOpenGLRenderInterface::EndWorld()
 		View.PickBlasts(Viewport,ViewWorldToCamera,BlastWaves);
 	FLOAT Gamma = ParseParam(appCmdLine(),TEXT("NOGAMMA")) ? 1.f : Viewport->GetOuterUClient()->Gamma;
 	RenDev->PostProcess(ViewValid,ViewCameraToScreen,Light,Gamma,ViewValid && RenDev->DepthOfField ? View.PickFocus(Viewport,ViewWorldToCamera) : 0.f,
-		ViewValid && RenDev->VolumetricFog ? PickFogLights() : NULL,BlastWaves);
+		ViewValid && RenDev->VolumetricFog ? RenDev->PickFogLights(Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog) : NULL,BlastWaves);
 	if( OverlayUsed )
 		RenDev->DrawFullscreen(RenDev->OverlayProgram,RenDev->Scene.DrawFramebuffer(),RenDev->Scene.Width,RenDev->Scene.Height,RenDev->Overlay.Texture,0,0,1);
 	OverlayUsed = 0;
