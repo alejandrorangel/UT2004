@@ -10,8 +10,8 @@
 //   MetalBackend.mm           (the GL calls)             everything that touches Metal
 // The world draws into a target of its own, scaled and multisampled like OpenGLDrv's, which the composite
 // of GLSLPostProcess.cpp puts into the drawable. The HUD and menus draw into the drawable after it.
-// Not ported yet: the composite's effects and the passes before it (OpenGLPostProcess.cpp, OpenGLFog.cpp),
-// the overlay for labels drawn within the world, deferred light beams, env map probes and screenshots.
+// Labels the level draws over itself go to an overlay that is laid over the post processed world, and
+// the fake light shafts wait until the level is done, as in OpenGLDrv.
 
 #ifndef HEADER_METALDRV
 #define HEADER_METALDRV
@@ -158,6 +158,7 @@ public:
 
 		FMetalStreamState	Streams[MTL_MAX_STREAMS];
 		INT					NumStreams;
+		FVertexStream*		Source;			// What Streams[0] was cached from, NULL for dynamic vertices. Only valid until the draw.
 		FMetalStreamState	Instances;
 		UBOOL				Instanced;
 		FMatrix				WorldToLightmap;
@@ -196,13 +197,23 @@ public:
 	EPrecacheMode		PrecacheMode;
 	UBOOL				InWorld,
 						ViewModel,		// Only the first person weapon is left of the world.
-						WorldDrawn;		// The level reached the world target.
+						WorldDrawn,		// The level reached the world target.
+						OverlayUsed;	// 2D drawn within the world went to the overlay this frame.
 	FVector				FogUp;
 	FMatrix				ViewWorldToCamera,
 						ViewCameraToScreen;
 	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
 						ViewFogColor;
 	FGLSLView			View;
+
+	struct FDeferredDraw
+	{
+		FSavedState		State;
+		EPrimitiveType	Type;
+		INT				FirstIndex,
+						NumPrimitives;
+	};
+	TArray<FDeferredDraw>	DeferredDraws;	// Light beams, drawn once the level is done. Dynamic indices stay valid for the frame.
 
 	TArray<BYTE>		DynamicVertices;
 	INT					DynamicStride,
@@ -254,7 +265,8 @@ public:
 	virtual FMetalTextureResource* CacheTexture(FBaseTexture* Texture);
 
 	// Points draws and clears at the state's target and gives its rect in that target's pixels.
-	void CommitTarget(FSavedState* S,INT* Rect);
+	void CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverlay = 0);
+	void DrawDeferred();
 
 private:
 	void Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT NumPrimitives,INT NumInstances);
@@ -353,14 +365,16 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 										Indirect,
 										Resolve,
 										Volumetric,
-										DepthOfFieldPass;
+										DepthOfFieldPass,
+										OverlayPass;
 	FMetalPostTarget					OcclusionTarget,
 										OcclusionHistory[2],	// Occlusion averaged over frames, alternating.
 										IndirectTarget,			// Light bounced off nearby surfaces at half the world size.
 										IndirectHistory[2],
 										ScatteringTarget,		// Light scattered by the fog at half the world size.
 										ScatterHistory[2],
-										FocusTarget;			// The lit world with its signed circle of confusion in alpha.
+										FocusTarget,			// The lit world with its signed circle of confusion in alpha.
+										OverlayTarget;			// Labels drawn within the world, laid over it after the post processing.
 	FGLSLFog							Fog;
 	FMetalTexture						*ShadowAtlas,			// Distance maps of static lights, as fractions of their radius.
 										*SunShadow;				// Where the sun's shadow begins along its axis, world anchored and wrapping.
@@ -391,6 +405,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	virtual FRenderCaps* GetRenderCaps();
 
 	FMetalResource* GetCachedResource(QWORD CacheId);
+	// A copy of the stream in which vertices at one position share the sum of their normals, for light beams.
+	FMetalBuffer* SmoothStream(FVertexStream* Source);
 	// Starts building the program of a material whose key was new.
 	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment);
 	// Without Wait an unfinished program returns 0 and its draws are skipped.
@@ -407,7 +423,8 @@ class UMetalRenderDevice : public URenderDevice, public FGLSLFogHost
 	// Makes the shadow textures on first use.
 	const FGLSLFogLights* PickFogLights(UViewport* Viewport,const FMatrix& ViewWorldToCamera,const FMatrix& ViewCameraToScreen,const FPlane& ViewFog);
 	// Covers Target, the drawable for NULL, with Program reading Inputs. Depth and the sun map are read nearest.
-	void DrawFullscreen(FMetalPostProgram& Program,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs);
+	// Over lays premultiplied alpha over what is there.
+	void DrawFullscreen(FMetalPostProgram& Program,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs,UBOOL Over = 0);
 	void CreatePostTarget(FMetalPostTarget& Target,INT Width,INT Height,INT Format);
 	void DestroyPostTargets();
 	// Averages Input with the history of former frames, reprojected by the camera's move. Returns the result.

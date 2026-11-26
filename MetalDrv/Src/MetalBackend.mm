@@ -105,6 +105,11 @@ struct FMetalBackend
 	id<MTLLibrary>				ClearLibrary = nil;
 
 	dispatch_group_t			Compiles = dispatch_group_create();
+	bool						CaptureRequested = false,
+								Captured = false;
+	id<MTLBuffer>				Capture = nil;
+	int							CaptureWidth = 0,
+								CaptureHeight = 0;
 	std::string					CacheDirectory;
 	id<MTLBinaryArchive>		Archive = nil;
 	bool						ArchiveChanged = false;
@@ -399,10 +404,52 @@ void MetalEndFrame(FMetalBackend* B)
 	BeginPass(B);
 	[B->Encoder endEncoding];
 	B->Encoder = nil;
-	[B->Commands presentDrawable:B->Drawable];
-	[B->Commands commit];
+	bool Capturing = B->CaptureRequested && !B->Layer.framebufferOnly;
+	if( Capturing )
+	{
+		id<MTLTexture> Source = B->Drawable.texture;
+		B->CaptureWidth		= (int)Source.width;
+		B->CaptureHeight	= (int)Source.height;
+		NSUInteger Bytes = (NSUInteger)B->CaptureWidth * B->CaptureHeight * 4;
+		if( !B->Capture || B->Capture.length < Bytes )
+			B->Capture = [B->Device newBufferWithLength:Bytes options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> Blit = [B->Commands blitCommandEncoder];
+		[Blit copyFromTexture:Source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(Source.width,Source.height,1)
+			toBuffer:B->Capture destinationOffset:0 destinationBytesPerRow:Source.width * 4 destinationBytesPerImage:Bytes];
+		[Blit endEncoding];
+	}
+	id<MTLCommandBuffer> Commands = B->Commands;
+	[Commands presentDrawable:B->Drawable];
+	[Commands commit];
 	B->Commands = nil;
 	B->Drawable = nil;
+	if( Capturing )
+	{
+		[Commands waitUntilCompleted];
+		B->Captured = true;
+		B->CaptureRequested = false;
+		// Only the captured frame pays for a drawable the CPU can read.
+		B->Layer.framebufferOnly = YES;
+	}
+}
+
+void MetalRequestCapture(FMetalBackend* B)
+{
+	// The layer hands out readable drawables from the next one on.
+	B->Layer.framebufferOnly = NO;
+	B->CaptureRequested = true;
+	B->Captured = false;
+}
+
+bool MetalTakeCapture(FMetalBackend* B,int* Width,int* Height,const unsigned char** Pixels)
+{
+	if( !B->Captured )
+		return false;
+	B->Captured	= false;
+	*Width		= B->CaptureWidth;
+	*Height		= B->CaptureHeight;
+	*Pixels		= (const unsigned char*)B->Capture.contents;
+	return true;
 }
 
 void MetalWaitIdle(FMetalBackend* B)
@@ -751,10 +798,13 @@ struct FPipelineKey
 	FMetalVertexAttribute	Attributes[METAL_MAX_ATTRIBUTES];
 	int						Strides[METAL_MAX_STREAMS];
 	unsigned short			PerInstance;
-	bool					Blend;
+	bool					Blend,
+							SeparateAlpha;
 	unsigned char			MaskOff[METAL_MAX_COLOR_TARGETS];
 	unsigned char			SrcBlend,
-							DstBlend;
+							DstBlend,
+							SrcAlphaBlend,
+							DstAlphaBlend;
 	FMetalFormats			Formats;
 };
 
@@ -776,6 +826,9 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 	memcpy(Key.MaskOff,D->MaskOff,sizeof(Key.MaskOff));
 	Key.SrcBlend	= D->Blend ? D->SrcBlend : 0;
 	Key.DstBlend	= D->Blend ? D->DstBlend : 0;
+	Key.SeparateAlpha	= D->Blend && D->SeparateAlpha;
+	Key.SrcAlphaBlend	= Key.SeparateAlpha ? D->SrcAlphaBlend : Key.SrcBlend;
+	Key.DstAlphaBlend	= Key.SeparateAlpha ? D->DstAlphaBlend : Key.DstBlend;
 	Key.Formats		= B->Formats;
 	std::string Bytes((const char*)&Key,sizeof(Key));
 	auto Found = B->Pipelines.find(Bytes);
@@ -834,8 +887,10 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 			if( Key.Blend && Color.pixelFormat != MTLPixelFormatInvalid )
 			{
 				Color.blendingEnabled				= YES;
-				Color.sourceRGBBlendFactor			= Color.sourceAlphaBlendFactor		= BlendFactors[Key.SrcBlend];
-				Color.destinationRGBBlendFactor		= Color.destinationAlphaBlendFactor	= BlendFactors[Key.DstBlend];
+				Color.sourceRGBBlendFactor			= BlendFactors[Key.SrcBlend];
+				Color.destinationRGBBlendFactor		= BlendFactors[Key.DstBlend];
+				Color.sourceAlphaBlendFactor		= BlendFactors[Key.SrcAlphaBlend];
+				Color.destinationAlphaBlendFactor	= BlendFactors[Key.DstAlphaBlend];
 			}
 		}
 		Desc.depthAttachmentPixelFormat	= Key.Formats.Depth;

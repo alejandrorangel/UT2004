@@ -44,6 +44,10 @@ void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,boo
 void MetalEndFrame(FMetalBackend* B);
 // Blocks until the GPU finished all committed work, before resources go away.
 void MetalWaitIdle(FMetalBackend* B);
+// Keeps a copy of the next frame's drawable, which MetalEndFrame waits for.
+void MetalRequestCapture(FMetalBackend* B);
+// The copy, BGRA rows top down, false when there is none.
+bool MetalTakeCapture(FMetalBackend* B,int* Width,int* Height,const unsigned char** Pixels);
 
 // Buffers live in memory the CPU and GPU share. One the GPU may still read must not be rewritten, use
 // MetalTransient for data that changes every frame.
@@ -167,10 +171,13 @@ struct FMetalDraw
 	FMetalTexture*			Textures[METAL_MAX_TEXTURES];
 	unsigned char			SamplerFlags[METAL_MAX_TEXTURES];	// EGLSLSamplerFlags bits.
 
-	bool					Blend;
+	bool					Blend,
+							SeparateAlpha;	// Alpha blends with SrcAlphaBlend and DstAlphaBlend, otherwise like the colour.
 	unsigned char			MaskOff[METAL_MAX_COLOR_TARGETS];	// Channels of each target left alone, see EMetalChannel.
 	unsigned char			SrcBlend,		// In EGLSLBlend's order.
-							DstBlend;
+							DstBlend,
+							SrcAlphaBlend,
+							DstAlphaBlend;
 	bool					DepthTest,		// Less or equal, otherwise always.
 							DepthWrite;
 	int						Cull;			// EMetalCull, front faces wind counterclockwise as in GL.

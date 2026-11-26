@@ -37,7 +37,8 @@ void UMetalRenderDevice::StaticConstructor()
 	new(GetClass(),TEXT("HeatHaze"),		RF_Public)UBoolProperty(CPP_PROPERTY(HeatHaze),			TEXT("Options"),CPF_Config);
 	new(GetClass(),TEXT("DefaultTexMipBias"),RF_Public)UFloatProperty(CPP_PROPERTY(DefaultTexMipBias),TEXT("Options"),0);
 	// This runs on the default object before the config loads, so inis without the keys get these.
-	UseVSync = 0;
+	// Offline play has no frame rate cap, so without vsync the GPU draws frames the display never shows.
+	UseVSync = 1;
 	ReduceMouseLag = 1;
 	Antialiasing = AmbientOcclusion = ContactShadows = ScreenSpaceReflections = GlobalIllumination = VolumetricFog = DepthOfField = HeatHaze = 1;
 	ResolutionScale = 100;
@@ -99,6 +100,7 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		StartPostProgram(Resolve,GLSLResolveFragmentShader);
 		StartPostProgram(Volumetric,GLSLVolumetricFragmentShader);
 		StartPostProgram(DepthOfFieldPass,GLSLDepthOfFieldFragmentShader);
+		StartPostProgram(OverlayPass,GLSLOverlayFragmentShader);
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -124,7 +126,7 @@ void UMetalRenderDevice::Exit(UViewport* Viewport)
 			MetalReleaseTexture(SunShadow);
 		ShadowAtlas = SunShadow = NULL;
 		FlushShadows();
-		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass };
+		FMetalPostProgram* Posts[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass };
 		for( INT i=0; i<ARRAY_COUNT(Posts); i++ )
 		{
 			if( Posts[i]->Program )
@@ -173,6 +175,63 @@ void UMetalRenderDevice::Flush(UViewport* Viewport)
 	PrecacheOnFlip = 1;
 
 	unguard;
+}
+
+FMetalBuffer* UMetalRenderDevice::SmoothStream(FVertexStream* Source)
+{
+	// Kept beside the original under an id no engine resource has.
+	QWORD				Id = Source->GetCacheId() | ((QWORD)1 << 63);
+	FMetalVertexStream*	Stream = (FMetalVertexStream*)GetCachedResource(Id);
+	if( !Stream )
+		Stream = new FMetalVertexStream(this,Id);
+	if( Stream->Buffer && Stream->CachedRevision == Source->GetRevision() )
+		return Stream->Buffer;
+
+	FVertexComponent Components[MAX_VERTEX_COMPONENTS];
+	INT NumComponents = Source->GetComponents(Components), Stride = Source->GetStride(), Position = INDEX_NONE, Normal = INDEX_NONE, Offset = 0;
+	for( INT i=0; i<NumComponents; i++ )
+	{
+		if( Components[i].Function == FVF_Position )
+			Position = Offset;
+		if( Components[i].Function == FVF_Normal )
+			Normal = Offset;
+		Offset += Components[i].Type == CT_Color ? 4 : (4 - Components[i].Type) * sizeof(FLOAT);
+	}
+
+	TArray<BYTE> Data;
+	Data.Add(Source->GetSize());
+	if( Data.Num() )
+		Source->GetStreamData(&Data(0));
+	if( Position != INDEX_NONE && Normal != INDEX_NONE )
+	{
+		TMap<DWORD,FVector> Sums;
+		for( INT Pass=0; Pass<2; Pass++ )
+			for( INT i=0; i+Stride<=Data.Num(); i+=Stride )
+			{
+				FVector&	N = *(FVector*)&Data(i + Normal);
+				DWORD		Hash = appMemCrc(&Data(i + Position),sizeof(FVector));
+				FVector*	Sum = Sums.Find(Hash);
+				if( Pass == 0 )
+				{
+					if( Sum )
+						*Sum += N;
+					else
+						Sums.Set(Hash,N);
+				}
+				// Opposed normals cancel out and leave no direction.
+				else if( Sum && Sum->SizeSquared() > 0.01f )
+					N = Sum->SafeNormal();
+			}
+	}
+
+	if( Stream->Buffer )
+		MetalReleaseBuffer(Stream->Buffer);
+	Stream->Buffer			= MetalCreateBuffer(Backend,Data.Num());
+	Stream->Size			= Data.Num();
+	Stream->CachedRevision	= Source->GetRevision();
+	if( Data.Num() )
+		appMemcpy(MetalBufferContents(Stream->Buffer),&Data(0),Data.Num());
+	return Stream->Buffer;
 }
 
 FMetalResource* UMetalRenderDevice::GetCachedResource(QWORD CacheId)
@@ -241,12 +300,33 @@ void UMetalRenderDevice::Present(UViewport* Viewport)
 	unguard;
 }
 
+// The drawable is gone once presented, so the frame is drawn again with a copy kept. Screenshots come
+// between frames, a frame that is being drawn cannot be drawn again and reads as black.
 void UMetalRenderDevice::ReadPixels(UViewport* Viewport,FColor* Pixels,UBOOL Flipped)
 {
 	guard(UMetalRenderDevice::ReadPixels);
-	// TODO: the drawable is framebufferOnly, screenshots will read the scene texture once there is one.
-	if( Viewport && Pixels )
-		appMemzero(Pixels,Viewport->SizeX * Viewport->SizeY * sizeof(FColor));
+
+	if( !Viewport || !Pixels )
+		return;
+	INT Width = Viewport->SizeX, Height = Viewport->SizeY;
+	appMemzero(Pixels,Width * Height * sizeof(FColor));
+	if( !Backend || LockedViewport )
+		return;
+	MetalRequestCapture(Backend);
+	Viewport->Repaint(1);
+	INT CaptureWidth, CaptureHeight;
+	const BYTE* Capture;
+	if( !MetalTakeCapture(Backend,&CaptureWidth,&CaptureHeight,&Capture) || CaptureWidth <= 0 || CaptureHeight <= 0 )
+		return;
+	// The drawable has more pixels than the viewport on a Retina display. Both are BGRA, rows top down.
+	for( INT Y=0; Y<Height; Y++ )
+	{
+		const BYTE*	Row = Capture + (SIZE_T)(Y * CaptureHeight / Height) * CaptureWidth * 4;
+		FColor*		Out = &Pixels[(Flipped ? Height - 1 - Y : Y) * Width];
+		for( INT X=0; X<Width; X++ )
+			appMemcpy(&Out[X],Row + (X * CaptureWidth / Width) * 4,4);
+	}
+
 	unguard;
 }
 
@@ -297,7 +377,7 @@ void UMetalRenderDevice::CreatePostTarget(FMetalPostTarget& Target,INT Width,INT
 void UMetalRenderDevice::DestroyPostTargets()
 {
 	FMetalPostTarget* Targets[] = { &OcclusionTarget, &OcclusionHistory[0], &OcclusionHistory[1], &IndirectTarget, &IndirectHistory[0], &IndirectHistory[1],
-		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget };
+		&ScatteringTarget, &ScatterHistory[0], &ScatterHistory[1], &FocusTarget, &OverlayTarget };
 	for( INT i=0; i<ARRAY_COUNT(Targets); i++ )
 	{
 		if( Targets[i]->Texture )
@@ -342,7 +422,7 @@ const FGLSLFogLights* UMetalRenderDevice::PickFogLights(UViewport* Viewport,cons
 	return Fog.PickFogLights(*this,Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog);
 }
 
-void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs)
+void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Target,INT Width,INT Height,const FMetalPostInput* Inputs,INT NumInputs,UBOOL Over)
 {
 	static FMetalDraw D;
 	appMemzero(&D,sizeof(D));
@@ -364,6 +444,9 @@ void UMetalRenderDevice::DrawFullscreen(FMetalPostProgram& P,FMetalTexture* Targ
 	D.Viewport[2]	= Width;
 	D.Viewport[3]	= Height;
 	D.DepthFar		= 1.f;
+	D.Blend			= Over != 0;
+	D.SrcBlend		= GB_One;
+	D.DstBlend		= GB_OneMinusSrcAlpha;
 	if( Target )
 	{
 		FMetalTarget T;
@@ -403,7 +486,7 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 {
 	guard(UMetalRenderDevice::PostProcess);
 
-	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass };
+	FMetalPostProgram* Needed[] = { &Composite, &Occlusion, &OcclusionResolve, &Indirect, &Resolve, &Volumetric, &DepthOfFieldPass, &OverlayPass };
 	for( INT i=0; i<ARRAY_COUNT(Needed); i++ )
 		if( !Needed[i]->Program || MetalProgramReady(Needed[i]->Program,1) != 1 )
 			return;
@@ -519,6 +602,11 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	}
 	else
 		DrawFullscreen(P,NULL,DrawableWidth,DrawableHeight,Inputs,ARRAY_COUNT(Inputs));
+	if( RI.OverlayUsed )
+	{
+		FMetalPostInput Overlay[] = { { "Frame", OverlayTarget.Texture } };
+		DrawFullscreen(OverlayPass,NULL,DrawableWidth,DrawableHeight,Overlay,ARRAY_COUNT(Overlay),1);
+	}
 	if( ViewValid )
 	{
 		PrevWorldToCamera	= WorldToCamera;

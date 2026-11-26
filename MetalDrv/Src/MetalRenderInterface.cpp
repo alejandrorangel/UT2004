@@ -92,9 +92,9 @@ void FMetalRenderInterface::SetViewport(INT X,INT Y,INT Width,INT Height)
 	CurrentState->ViewportHeight	= Height;
 }
 
-// As OpenGLDrv's CommitTarget. A render target takes the viewport as it is. The world and the drawable map
-// the viewport's pixels onto theirs, which are more on a Retina display and fewer for a scaled world.
-void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect)
+// As OpenGLDrv's CommitTarget. A render target takes the viewport as it is. The world, the overlay and the
+// drawable map the viewport's pixels onto theirs, which are more on a Retina display and fewer for a scaled world.
+void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect,UBOOL ToOverlay)
 {
 	FMetalTarget	Target;
 	appMemzero(&Target,sizeof(Target));
@@ -112,7 +112,21 @@ void FMetalRenderInterface::CommitTarget(FSavedState* S,INT* Rect)
 		return;
 	}
 	INT MainWidth = RenDev->DrawableWidth, MainHeight = RenDev->DrawableHeight;
-	if( InWorld && World.Color )
+	if( ToOverlay )
+	{
+		FMetalPostTarget& Overlay = RenDev->OverlayTarget;
+		RenDev->CreatePostTarget(Overlay,MainWidth,MainHeight,MPF_RGBA8);
+		Target.NumColors	= 1;
+		Target.Color[0]		= Overlay.Texture;
+		MetalSetTarget(RenDev->Backend,&Target);
+		if( !OverlayUsed )
+		{
+			INT Full[4] = { 0, 0, MainWidth, MainHeight };
+			MetalClear(RenDev->Backend,1,0,0,0,0,0,1.f,Full);
+			OverlayUsed = 1;
+		}
+	}
+	else if( InWorld && World.Color )
 	{
 		Target.NumColors	= World.Extra[0] ? 1 + MET_Max : 1;
 		Target.Color[0]		= World.Samples ? World.MultisampleColor : World.Color;
@@ -150,6 +164,9 @@ void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLO
 			return;
 		EndWorld();
 	}
+	// Sky zones and mirrors draw first and the level clears depth over them, their beams belong to their depth.
+	if( UseDepth && InWorld && !CurrentState->RenderTarget )
+		DrawDeferred();
 	if( !RenDev->FrameBegun || (!UseColor && !UseDepth) )
 		return;
 	INT Rect[4];
@@ -162,7 +179,7 @@ void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLO
 void FMetalRenderInterface::BeginWorld()
 {
 	InWorld = 1;
-	ViewModel = WorldDrawn = 0;
+	ViewModel = WorldDrawn = OverlayUsed = 0;
 	ViewFog = FPlane(0,0,0,0);
 	View.WorldLights.Empty();
 	// The engine's clears before the world began reached the drawable.
@@ -183,6 +200,7 @@ void FMetalRenderInterface::BeginViewModel(const FMatrix& WorldToCamera,const FM
 {
 	if( !InWorld )
 		return;
+	DrawDeferred();
 	ViewModel			= 1;
 	ViewWorldToCamera	= WorldToCamera;
 	ViewCameraToScreen	= CameraToScreen;
@@ -193,6 +211,7 @@ void FMetalRenderInterface::EndWorld()
 {
 	if( !InWorld )
 		return;
+	DrawDeferred();
 	// Depth needs the player's projection and the level in the world target, letterboxing moves the projection off it.
 	UBOOL ViewValid = ViewModel && WorldDrawn && !Viewport->bRenderCinematics;
 	InWorld = ViewModel = 0;
@@ -212,9 +231,26 @@ void FMetalRenderInterface::EndWorld()
 	RenDev->PostProcess(ViewValid,Light,Gamma,ViewValid && RenDev->DepthOfField ? View.PickFocus(Viewport,ViewWorldToCamera) : 0.f,
 		ViewValid && RenDev->VolumetricFog ? RenDev->PickFogLights(Viewport,ViewWorldToCamera,ViewCameraToScreen,ViewFog) : NULL,BlastWaves);
 	View.WorldLights.Empty();
+	OverlayUsed = 0;
 	INT Full[4] = { 0, 0, RenDev->DrawableWidth, RenDev->DrawableHeight };
 	MetalSetTarget(RenDev->Backend,NULL);
 	MetalClear(RenDev->Backend,0,0,0,0,0,1,1.f,Full);
+}
+
+void FMetalRenderInterface::DrawDeferred()
+{
+	if( !DeferredDraws.Num() )
+		return;
+	PushState();
+	for( INT i=0; i<DeferredDraws.Num(); i++ )
+	{
+		FDeferredDraw& D = DeferredDraws(i);
+		*CurrentState = D.State;
+		CurrentState->Material.Beam = 0;
+		Draw(D.Type,D.FirstIndex,D.NumPrimitives,0);
+	}
+	PopState();
+	DeferredDraws.Empty(DeferredDraws.Num());
 }
 
 void FMetalRenderInterface::SetCullMode(ECullMode CullMode)
@@ -311,6 +347,7 @@ INT FMetalRenderInterface::SetVertexStreams(EVertexShader Shader,FVertexStream**
 	for( INT i=0; i<NumStreams; i++ )
 		Size += CacheStream(RenDev,Streams[i],CurrentState->Streams[i]);
 	CurrentState->NumStreams = NumStreams;
+	CurrentState->Source = NumStreams ? Streams[0] : NULL;
 	return Size;
 }
 
@@ -337,6 +374,7 @@ INT FMetalRenderInterface::UseDynamicVertices(FMetalBuffer* Buffer,INT Offset,IN
 	Out.NumComponents	= NumComponents;
 	appMemcpy(Out.Components,Components,NumComponents * sizeof(FVertexComponent));
 	CurrentState->NumStreams = 1;
+	CurrentState->Source = NULL;
 	return 0;
 }
 
@@ -482,6 +520,21 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	if( NumPrimitives <= 0 || !RenDev->FrameBegun || !P || !RenDev->ProgramReady(P,S->RenderTarget != NULL) )
 		return;
 
+	// The engine sorts translucent actors by their centre, which puts long beams behind foliage they stand in
+	// front of. Adding is order independent, so beams wait until the level is done.
+	if( M.Beam && !NumInstances && InWorld && !ViewModel && !S->RenderTarget && S->Source )
+	{
+		FDeferredDraw& Deferred	= DeferredDraws(DeferredDraws.Add());
+		Deferred.State			= *S;
+		// Flat faces would each get one brightness, the soft edge needs normals that turn across them.
+		Deferred.State.Streams[0].Buffer = RenDev->SmoothStream(S->Source);
+		Deferred.State.Source	= NULL;
+		Deferred.Type			= PrimitiveType;
+		Deferred.FirstIndex		= FirstIndex;
+		Deferred.NumPrimitives	= NumPrimitives;
+		return;
+	}
+
 	// The first 2D draw after the weapon ends the world.
 	UBOOL Perspective = S->CameraToScreen.M[2][3] == 1.f;
 	if( InWorld && !S->RenderTarget )
@@ -491,6 +544,10 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 		else if( !Perspective )
 			EndWorld();
 	}
+	// Labels the level draws over itself stay out of its post processing, like the HUD. The overlay keeps
+	// premultiplied alpha, which holds blending over and adding but not multiplying.
+	UBOOL ToOverlay = InWorld && !ViewModel && WorldDrawn && !Perspective && !S->RenderTarget
+		&& (M.DstBlend == GB_OneMinusSrcAlpha || M.DstBlend == GB_One);
 
 	static FMetalDraw D;
 	appMemzero(&D,sizeof(D));
@@ -599,8 +656,9 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	PutUniform(Uniforms,P->Uniforms[MU_AlphaRef],&M.AlphaRef,sizeof(FLOAT));
 	if( P->Uniforms[MU_Probe] != INDEX_NONE )
 	{
-		// TODO: OpenGLDrv's FindProbe. Until then the env maps reflect as if from infinitely far.
-		FLOAT Probe[3][4] = { { 0, 0, 0, 0 }, { -1e8f, -1e8f, -1e8f, 0 }, { 1e8f, 1e8f, 1e8f, 0 } };
+		// A vec3 array in std140 has a stride of four floats.
+		FGLSLView::FProbe Found = View.FindProbe(Viewport,S->LocalToWorld,ViewModel);
+		FLOAT Probe[3][4] = { { Found.Origin.X, Found.Origin.Y, Found.Origin.Z, 0 }, { Found.Min.X, Found.Min.Y, Found.Min.Z, 0 }, { Found.Max.X, Found.Max.Y, Found.Max.Z, 0 } };
 		PutUniform(Uniforms,P->Uniforms[MU_Probe],Probe,sizeof(Probe));
 	}
 	for( INT i=0; i<M.NumMatrices; i++ )
@@ -611,11 +669,11 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	D.UniformSize	= P->UniformSize;
 
 	// Where the draw goes. Metal keeps render targets top down like D3D, so nothing is flipped.
-	CommitTarget(S,D.Viewport);
+	CommitTarget(S,D.Viewport,ToOverlay);
 	D.DepthNear	= 0.f;
 	D.DepthFar	= 1.f;
 	// The weapon gets the front of the depth range, so walls never cut into it.
-	if( InWorld && !S->RenderTarget )
+	if( InWorld && !S->RenderTarget && !ToOverlay )
 	{
 		D.DepthNear	= ViewModel ? 0.f : VIEW_MODEL_DEPTH;
 		D.DepthFar	= ViewModel ? VIEW_MODEL_DEPTH : 1.f;
@@ -634,7 +692,7 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	if( S->WorldToCamera != FMatrix::Identity )
 		FogUp = S->WorldToCamera.TransformNormal(FVector(0,0,1)).SafeNormal();
 	// W tells solid draws they are in the world, where they put out the heat of what they cover.
-	UBOOL WorldTarget = InWorld && !S->RenderTarget;
+	UBOOL WorldTarget = InWorld && !S->RenderTarget && !ToOverlay;
 	Scene.FogUp				= FPlane(FogUp,WorldTarget ? 1.f : 0.f);
 	INT NumLights = 0;
 	for( INT i=0; i<GLSL_MAX_LIGHTS; i++ )
@@ -664,6 +722,14 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	D.Blend			= !(M.SrcBlend == GB_One && M.DstBlend == GB_Zero);
 	D.SrcBlend		= M.SrcBlend;
 	D.DstBlend		= M.DstBlend;
+	if( D.Blend && ToOverlay )
+	{
+		// Adding leaves what is beneath visible.
+		UBOOL Covers		= M.DstBlend != GB_One;
+		D.SeparateAlpha		= 1;
+		D.SrcAlphaBlend		= Covers ? GB_One : GB_Zero;
+		D.DstAlphaBlend		= Covers ? GB_OneMinusSrcAlpha : GB_One;
+	}
 	D.DepthTest		= M.ZTest != 0;
 	D.DepthWrite	= M.ZWrite != 0;
 	// D3D culls by on screen winding.
