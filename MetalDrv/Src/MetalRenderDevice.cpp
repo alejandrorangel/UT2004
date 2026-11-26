@@ -566,7 +566,9 @@ void UMetalRenderDevice::PostProcess(UBOOL ViewValid,const FPlane& Light,FLOAT G
 	if( Bounce )
 	{
 		// Ten bits would clip bright glows, and the history would leave dim haze stuck a few steps off.
-		CreatePostTarget(IndirectTarget,(World.Width + 1) / 2,(World.Height + 1) / 2,MPF_RG11B10F);
+		// A quarter of the world size, the light it bounces changes slowly across the screen.
+		CreatePostTarget(IndirectTarget,(World.Width + 3) / 4,(World.Height + 3) / 4,MPF_RG11B10F);
+		Indirect.Set("Scale",4.f);
 		Indirect.Set("Proj",Proj);
 		Indirect.Set("FrameIndex",(FLOAT)(FrameCount & 1023));
 		Indirect.Set("Up",&Up.X,sizeof(FVector));

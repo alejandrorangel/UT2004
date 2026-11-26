@@ -168,7 +168,7 @@ const ANSICHAR* GLSLOcclusionFragmentShader =
 	"	FragColor = vec4(AO, Shadow, 0.0, 1.0);\n"
 	"}\n";
 
-// Light bounced once off the surfaces around each point, at half the world size. The lit frame already
+// Light bounced once off the surfaces around each point, at a half or a quarter of the world size, Scale. The lit frame already
 // holds the light the baked lighting sends off every visible surface, so it is gathered from there with
 // the haze taken out. Nothing tests what lies between a tap and the point, so light leaks through thin
 // walls within the radius.
@@ -178,10 +178,11 @@ const ANSICHAR* GLSLIndirectFragmentShader =
 	"uniform sampler2D Frame;\n"
 	"uniform vec3 Up, FogColor;\n"
 	"uniform vec4 Fog;\n"
-	"uniform float FrameIndex;\n"
+	"uniform float FrameIndex, Scale;\n"
 	"void main()\n"
 	"{\n"
-	"	ivec2 P = ivec2(gl_FragCoord.xy) * 2;\n"
+	// A device that sets no scale renders at half size.
+	"	ivec2 P = ivec2(gl_FragCoord.xy) * (Scale > 0.0 ? int(Scale) : 2);\n"
 	"	float D = DepthAt(P);\n"
 	"	if (D < Split || D >= 1.0)\n"
 	"	{\n"
@@ -197,9 +198,11 @@ const ANSICHAR* GLSLIndirectFragmentShader =
 	"	const float Radius = 320.0, Strength = 6.0;\n"
 	"	float Pixels = min(Radius * 0.5 * Height / (Proj.y * C.z), Height * 0.25);\n"
 	"	vec3 Sum = vec3(0.0);\n"
-	"	for (int i = 0; i < 16; i++)\n"
+	// Eight taps a frame, the history keeps about ten frames, so a still view averages some eighty. Sixteen
+	// took twice the time, near a fifth of the GPU's frame, for no difference a still view showed.
+	"	for (int i = 0; i < 8; i++)\n"
 	"	{\n"
-	"		float A = (float(i) + Noise) / 16.0;\n"
+	"		float A = (float(i) + Noise) / 8.0;\n"
 	"		float Angle = 6.2831853 * (float(i) * 0.618034 + Noise);\n"
 	"		ivec2 Q = ClampPixel(P + ivec2(vec2(cos(Angle), sin(Angle)) * A * Pixels));\n"
 	"		float QD = DepthAt(Q);\n"
@@ -211,7 +214,7 @@ const ANSICHAR* GLSLIndirectFragmentShader =
 	"		vec3 L = texelFetch(Frame, Q, 0).rgb;\n"
 	"		Sum += (L - min(FogColor * FogAt(C + V, Up, Fog), L)) * W;\n"
 	"	}\n"
-	"	FragColor = vec4(Sum * Strength / 16.0, 1.0);\n"
+	"	FragColor = vec4(Sum * Strength / 8.0, 1.0);\n"
 	"}\n";
 
 // Params holds the inverse gamma, the occlusion switch, the global illumination switch and in W the
@@ -378,7 +381,10 @@ const ANSICHAR* GLSLCompositeFragmentShader =
 	"	{\n"
 	"		bool Weapon = D < Split, Sky = D >= 1.0;\n"
 	"		float Z = LinearZ(D);\n"
-	"		ivec2 Size = (textureSize(Depth, 0) + 1) / 2;\n"
+	"		ivec2 Size = (textureSize(Depth, 0) + 1) / 2, BounceSize = textureSize(Indirect, 0);\n"
+	// The bounced light may be a quarter of the world size, its texels repeat across the half size taps.
+	// Shifted, a division in each tap cost the composite more than the quarter size saved.
+	"		int BounceShift = findMSB(int(float(textureSize(Depth, 0).y) / float(BounceSize.y) + 0.5));\n"
 	"		vec2 Sum = vec2(0.0);\n"
 	"		vec3 Scatter = vec3(0.0), Bounce = vec3(0.0);\n"
 	"		float Weights = 0.0;\n"
@@ -392,7 +398,7 @@ const ANSICHAR* GLSLCompositeFragmentShader =
 	"				float W = Sky ? 1.0 : max(1.0 - abs(LinearZ(QD) - Z) / (0.05 * Z + 1.0), 0.0) + 0.001;\n"
 	"				Sum += texelFetch(Occlusion, Q, 0).rg * W;\n"
 	"				Scatter += texelFetch(Scattering, Q, 0).rgb * W;\n"
-	"				Bounce += texelFetch(Indirect, Q, 0).rgb * W;\n"
+	"				Bounce += texelFetch(Indirect, min((Q * 2) >> BounceShift, BounceSize - 1), 0).rgb * W;\n"
 	"				Weights += W;\n"
 	"			}\n"
 	"		if (!Sky && (Params.y > 0.0 || Params.z > 0.0))\n"
@@ -571,7 +577,8 @@ const ANSICHAR* GLSLVolumetricFragmentShader =
 // the point was last frame and limited to the range around it now, so nothing trails behind motion.
 // The range comes from neighbours at the point's own depth, or what a swaying twig left behind would
 // still fit the range of the sky beside it and outline the twig. A half size texel is centred half a
-// pixel past the pixel it was traced for, read anywhere else the history creeps across the screen.
+// pixel past the pixel it was traced for, a quarter size one one and a half, read anywhere else the
+// history creeps across the screen.
 const ANSICHAR* GLSLResolveFragmentShader =
 	POST_COMMON
 	"uniform sampler2D Frame, History;\n"
@@ -581,15 +588,17 @@ const ANSICHAR* GLSLResolveFragmentShader =
 	"void main()\n"
 	"{\n"
 	"	ivec2 Q = ivec2(gl_FragCoord.xy), Size = textureSize(Frame, 0);\n"
+	// Half or quarter size, the sizes are rounded up.
+	"	int S = int(float(textureSize(Depth, 0).y) / float(Size.y) + 0.5);\n"
 	"	vec3 C = texelFetch(Frame, Q, 0).rgb, Lo = C, Hi = C;\n"
-	"	ivec2 P = Q * 2;\n"
+	"	ivec2 P = Q * S;\n"
 	"	float D = DepthAt(P), Z = LinearZ(D);\n"
 	"	bool Sky = D >= 1.0;\n"
 	"	for (int Y = -1; Y <= 1; Y++)\n"
 	"		for (int X = -1; X <= 1; X++)\n"
 	"		{\n"
 	"			ivec2 N = clamp(Q + ivec2(X, Y), ivec2(0), Size - 1);\n"
-	"			float ND = DepthAt(N * 2);\n"
+	"			float ND = DepthAt(N * S);\n"
 	"			if ((ND >= 1.0) != Sky || (!Sky && abs(LinearZ(ND) - Z) > 0.05 * Z + 1.0))\n"
 	"				continue;\n"
 	"			vec3 S = texelFetch(Frame, N, 0).rgb;\n"
@@ -600,7 +609,7 @@ const ANSICHAR* GLSLResolveFragmentShader =
 	"	vec4 Prev = Reproject * (Sky ? vec4(NDC * Proj.xy, 1.0, 0.0) : vec4(PosAt(P), 1.0));\n"
 	"	vec2 UV0 = Prev.xy / (Prev.z * PrevProj.xy) * 0.5 + 0.5;\n"
 	"	float W = Prev.z > 0.0 && all(greaterThan(UV0, vec2(0.0))) && all(lessThan(UV0, vec2(1.0))) ? HistoryWeight : 0.0;\n"
-	"	UV0 = (UV0 * vec2(textureSize(Depth, 0)) + 0.5) / (2.0 * vec2(textureSize(History, 0)));\n"
+	"	UV0 = (UV0 * vec2(textureSize(Depth, 0)) + 0.5 * float(S) - 0.5) / (float(S) * vec2(textureSize(History, 0)));\n"
 	"	FragColor = vec4(mix(C, clamp(texture(History, UV0).rgb, Lo, Hi), W), 1.0);\n"
 	"}\n";
 
