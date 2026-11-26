@@ -52,6 +52,8 @@ The output lands in `build/<preset>/System/`. The Android build writes `build/an
 
 `python3 Tools/tidy.py` runs clang-tidy with the checks in `.clang-tidy` (Linux, needs Clang). GitHub Actions runs it on every push to `main` and every pull request and then builds and packages every platform. A tag like `v1.0.0` or `v1.0.0-rc.1` also publishes the files as a release and the web build to GitHub Pages.
 
+`python3 Tools/benchmark.py` runs the game's `-benchmark` mode a few times over camera flybys and a 16 bot match and prints each one's median frame time. `--vary Key=A,B` compares the values of a render device setting run by run, see `--help`.
+
 The Windows installer is the `msi` target (`cmake --build --preset win64-release --target msi`). It needs the [WiX](https://wixtoolset.org) .NET tool with its UI and Util extensions on the path.
 
 ### Script packages
