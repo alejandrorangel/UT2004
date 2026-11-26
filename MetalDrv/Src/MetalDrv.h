@@ -120,7 +120,8 @@ struct FMetalProgramEntry
 {
 	TArray<BYTE>		Key;
 	FMetalProgramEntry*	NextSameHash;
-	FMetalProgram*		Program;		// NULL when it failed to build, its draws are skipped.
+	FMetalProgram*		Program;		// Built in the background, its draws are skipped until it is ready.
+	UBOOL				LayoutRead;		// Uniforms holds the offsets the translation gave.
 	INT					UniformSize,
 						Uniforms[MU_Max];
 };
@@ -270,7 +271,8 @@ class UMetalRenderDevice : public URenderDevice
 	INT						DrawableWidth,
 							DrawableHeight;
 	DWORD					FrameCount;
-	FString					GpuName;
+	FString					GpuName,
+							ShaderCacheDirectory;	// Absolute, empty without a cache.
 
 	TMap<QWORD,FMetalResource*>			Resources;
 	TMap<DWORD,FMetalProgramEntry*>		Programs;	// By key hash, chained through NextSameHash.
@@ -296,8 +298,10 @@ class UMetalRenderDevice : public URenderDevice
 	virtual FRenderCaps* GetRenderCaps();
 
 	FMetalResource* GetCachedResource(QWORD CacheId);
-	// Builds the program of a material whose key was new.
+	// Starts building the program of a material whose key was new.
 	FMetalProgramEntry* BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment);
+	// Without Wait an unfinished program returns 0 and its draws are skipped.
+	UBOOL ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait);
 };
 
 #define AUTO_INITIALIZE_REGISTRANTS_METALDRV UMetalRenderDevice::StaticClass();

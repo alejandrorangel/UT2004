@@ -26,6 +26,16 @@ static TArray<ANSICHAR> ToAnsi(const FString& Source)
 	return Result;
 }
 
+// Bumped whenever MetalShader writes different MSL for the same GLSL, so older cache files are not read.
+#define METAL_TRANSLATION_VERSION "MetalShader 1"
+
+static QWORD HashText(QWORD Hash,const ANSICHAR* Text)
+{
+	for( ; *Text; Text++ )
+		Hash = (Hash ^ (BYTE)*Text) * 0x100000001B3ull;
+	return Hash;
+}
+
 FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT KeyNum,UBOOL Instanced,const FString& Fragment)
 {
 	guard(UMetalRenderDevice::BuildProgram);
@@ -33,12 +43,11 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 	FMetalProgramEntry* Entry = new FMetalProgramEntry;
 	Entry->Key.Add(KeyNum);
 	appMemcpy(&Entry->Key(0),&Key(0),KeyNum);
-	Entry->Program = NULL;
+	Entry->LayoutRead = 0;
 	Entry->UniformSize = 0;
 	for( INT i=0; i<MU_Max; i++ )
 		Entry->Uniforms[i] = INDEX_NONE;
 
-	// Only the colour is drawn until the world framebuffer has the reflection and albedo targets.
 	// The shader is ANSI already, assembled without TCHAR conversions.
 	const ANSICHAR* Header = Instanced ? "#version 300 es\n#define INSTANCED\n" : "#version 300 es\n";
 	TArray<ANSICHAR> VertexText;
@@ -46,26 +55,40 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 	strcpy(&VertexText(0),Header);
 	strcat(&VertexText(0),GLSLVertexShader);
 	TArray<ANSICHAR> FragmentText = ToAnsi(Fragment);
-	FMetalShaderResult* Result = new FMetalShaderResult;
-	if( !MetalTranslateShaders(&VertexText(0),&FragmentText(0),AttributeNames,MA_Max,1,Result) )
+
+	// Only the colour is drawn until the world framebuffer has the reflection and albedo targets.
+	const UINT Outputs = 1;
+	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,METAL_TRANSLATION_VERSION),&VertexText(0)),&FragmentText(0));
+	Hash = (Hash ^ Outputs) * 0x100000001B3ull;
+	FString File = ShaderCacheDirectory.Len() ? ShaderCacheDirectory * FString::Printf(TEXT("%08X%08X.msl"),(DWORD)(Hash >> 32),(DWORD)Hash) : FString();
+	Entry->Program = MetalStartProgram(Backend,&VertexText(0),&FragmentText(0),AttributeNames,MA_Max,Outputs,File.Len() ? appToAnsi(*File) : NULL);
+	return Entry;
+
+	unguard;
+}
+
+UBOOL UMetalRenderDevice::ProgramReady(FMetalProgramEntry* Entry,UBOOL Wait)
+{
+	INT Status = MetalProgramReady(Entry->Program,Wait != 0);
+	if( Status < 0 && !Entry->LayoutRead )
 	{
-		debugf(NAME_Warning,TEXT("MetalDrv: Shader translation failed: %s"),appFromAnsi(Result->Error));
-		delete Result;
-		return Entry;
+		Entry->LayoutRead = 1;
+		debugf(NAME_Warning,TEXT("MetalDrv: Shader build failed: %s"),appFromAnsi(MetalProgramError(Entry->Program)));
 	}
-	ANSICHAR Error[4096] = "";
-	Entry->Program = MetalCreateProgram(Backend,Result->Source[MSS_Vertex],Result->Source[MSS_Fragment],Error,sizeof(Error));
-	if( !Entry->Program )
-		debugf(NAME_Warning,TEXT("MetalDrv: Shader compile failed: %s"),appFromAnsi(Error));
+	if( Status != 1 )
+		return 0;
+	if( Entry->LayoutRead )
+		return 1;
 
 	// glslang lays the loose uniforms out once for both stages, so either stage's list has all of them.
+	const FMetalShaderResult* Layout = MetalProgramLayout(Entry->Program);
 	static const ANSICHAR* Names[] = { "LocalToWorld", "NormalToWorld", "WorldToLightmap", "InstanceRange", "Wind", "AlphaRef", "Probe" };
 	for( INT Stage=0; Stage<MSS_Max; Stage++ )
 	{
-		Entry->UniformSize = Max(Entry->UniformSize,Result->UniformSize[Stage]);
-		for( INT i=0; i<Result->NumUniforms[Stage]; i++ )
+		Entry->UniformSize = Max(Entry->UniformSize,Layout->UniformSize[Stage]);
+		for( INT i=0; i<Layout->NumUniforms[Stage]; i++ )
 		{
-			const FMetalShaderUniform& U = Result->Uniforms[Stage][i];
+			const FMetalShaderUniform& U = Layout->Uniforms[Stage][i];
 			INT Slot = INDEX_NONE;
 			for( INT n=0; n<ARRAY_COUNT(Names); n++ )
 				if( strcmp(U.Name,Names[n]) == 0 )
@@ -76,11 +99,8 @@ FMetalProgramEntry* UMetalRenderDevice::BuildProgram(const TArray<BYTE>& Key,INT
 				Entry->Uniforms[Slot] = U.Offset;
 		}
 	}
-	MetalFreeShaderResult(Result);
-	delete Result;
-	return Entry;
-
-	unguard;
+	Entry->LayoutRead = 1;
+	return 1;
 }
 
 UBOOL FMetalRenderInterface::CompileMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial)

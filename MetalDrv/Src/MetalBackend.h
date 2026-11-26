@@ -65,8 +65,21 @@ FMetalTexture* MetalCreateTexture(FMetalBackend* B,bool Cube,EMetalPixelFormat F
 void MetalUploadTexture(FMetalTexture* Texture,int Face,int Mip,int X,int Y,int Width,int Height,const void* Data,int Pitch);
 void MetalReleaseTexture(FMetalTexture* Texture);
 
-// Compiles translated shaders. Error receives the log when it fails and the result is NULL.
-FMetalProgram* MetalCreateProgram(FMetalBackend* B,const char* VertexMSL,const char* FragmentMSL,char* Error,int ErrorSize);
+// Where the translated shaders and the binary archive of pipeline states are kept between runs.
+// Opens the archive a former run left there.
+void MetalSetCacheDirectory(FMetalBackend* B,const char* Directory);
+// Writes the pipeline states that are new since the archive was opened or saved.
+void MetalSaveCache(FMetalBackend* B);
+
+// Translates the GLSL pair as MetalTranslateShaders does and compiles it, on a background thread. The
+// translation is read from CacheFile when a former run wrote it there, and written there otherwise.
+FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,const char* CacheFile);
+// 1 once the program can draw, 0 while it is built, -1 when that failed. Wait blocks until it is known.
+int MetalProgramReady(FMetalProgram* Program,bool Wait);
+// What the translation found, once the program is ready. The sources are gone by then.
+const FMetalShaderResult* MetalProgramLayout(FMetalProgram* Program);
+const char* MetalProgramError(FMetalProgram* Program);
+// May be called while the program is still built.
 void MetalReleaseProgram(FMetalProgram* Program);
 
 enum EMetalVertexFormat

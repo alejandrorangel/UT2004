@@ -71,6 +71,12 @@ UBOOL UMetalRenderDevice::SetRes(UViewport* Viewport,INT NewX,INT NewY,UBOOL Ful
 		GpuName		= appFromAnsi(Name);
 		SupportsBC	= MetalSupportsBC(Backend);
 		debugf(TEXT("MetalDrv: %s, BC textures %i"),*GpuName,SupportsBC);
+		// Beside OpenGLDrv's, in the folder the game writes to: the home folder's or, with -nohomedir, the install's.
+		FString Base = GFileManager->CalcHomeDir();
+		if( Base.Right(1) != PATH_SEPARATOR )
+			Base += PATH_SEPARATOR;
+		ShaderCacheDirectory = Base + TEXT("..") PATH_SEPARATOR TEXT("ShaderCache") PATH_SEPARATOR TEXT("Metal");
+		MetalSetCacheDirectory(Backend,appToAnsi(*ShaderCacheDirectory));
 	}
 	MetalSetPresentMode(Backend,UseVSync != 0,ReduceMouseLag != 0);
 	Viewport->PendingFrame = 0;
@@ -99,7 +105,10 @@ void UMetalRenderDevice::Flush(UViewport* Viewport)
 	guard(UMetalRenderDevice::Flush);
 
 	if( Backend )
+	{
 		MetalWaitIdle(Backend);
+		MetalSaveCache(Backend);
+	}
 
 	TArray<FMetalResource*> All;
 	for( TMap<QWORD,FMetalResource*>::TIterator It(Resources); It; ++It )
@@ -172,6 +181,11 @@ FRenderInterface* UMetalRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT
 void UMetalRenderDevice::Unlock(FRenderInterface* RI)
 {
 	RenderInterface.Unlocked();
+	// The loading screen covers the builds the precache started, so the first frame has the whole level.
+	if( LockedViewport && LockedViewport->Precaching )
+		for( TMap<DWORD,FMetalProgramEntry*>::TIterator It(Programs); It; ++It )
+			for( FMetalProgramEntry* Entry = It.Value(); Entry; Entry = Entry->NextSameHash )
+				ProgramReady(Entry,1);
 	LockedViewport = NULL;
 }
 

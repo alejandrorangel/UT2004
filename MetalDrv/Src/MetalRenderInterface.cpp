@@ -386,7 +386,7 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	FSavedState*			S = CurrentState;
 	FMetalMaterialState&	M = S->Material;
 	FMetalProgramEntry*		P = M.Program;
-	if( NumPrimitives <= 0 || !RenDev->FrameBegun || !P || !P->Program )
+	if( NumPrimitives <= 0 || !RenDev->FrameBegun || !P || !RenDev->ProgramReady(P,0) )
 		return;
 
 	// The first 2D draw after the weapon ends the world.

@@ -4,7 +4,11 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_metal.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -22,11 +26,21 @@ struct FMetalTexture
 	int				Format;
 };
 
+// Shared with the background task that builds it, so the engine may let go of a program still building.
+struct FMetalProgramState
+{
+	std::atomic<int>		Status{0};		// See MetalProgramReady.
+	dispatch_semaphore_t	Done;
+	id<MTLFunction>			Vertex,
+							Fragment;
+	unsigned				Attributes = 0;	// Bit per attribute the vertex function reads.
+	FMetalShaderResult		Layout;
+	char					Error[4096] = "";
+};
+
 struct FMetalProgram
 {
-	id<MTLFunction>	Vertex,
-					Fragment;
-	unsigned		Attributes;		// Bit per attribute the vertex function reads.
+	std::shared_ptr<FMetalProgramState>	S;
 };
 
 // Memory for one frame's data, reused once the GPU is past that frame.
@@ -78,6 +92,11 @@ struct FMetalBackend
 	id<MTLSamplerState>			Samplers[SAMPLER_VARIANTS];
 	id<MTLTexture>				Black = nil;	// What an empty texture slot samples, like an incomplete GL texture.
 	id<MTLRenderPipelineState>	ClearPipelines[2];	// Without and with colour writes.
+
+	dispatch_group_t			Compiles = dispatch_group_create();
+	std::string					CacheDirectory;
+	id<MTLBinaryArchive>		Archive = nil;
+	bool						ArchiveChanged = false;
 };
 
 // A triangle over the viewport, whose depth range is the clear's depth.
@@ -155,6 +174,9 @@ void MetalDestroy(FMetalBackend* B)
 {
 	if( !B )
 		return;
+	// The background compiles use the device.
+	dispatch_group_wait(B->Compiles,DISPATCH_TIME_FOREVER);
+	MetalSaveCache(B);
 	MetalWaitIdle(B);
 	SDL_Metal_DestroyView(B->View);
 	delete B;
@@ -384,34 +406,190 @@ void MetalReleaseTexture(FMetalTexture* Texture)
 	delete Texture;
 }
 
-FMetalProgram* MetalCreateProgram(FMetalBackend* B,const char* VertexMSL,const char* FragmentMSL,char* Error,int ErrorSize)
+static void MakeDirectories(const std::string& Path)
+{
+	for( size_t At = Path.find('/',1); At != std::string::npos; At = Path.find('/',At + 1) )
+		mkdir(Path.substr(0,At).c_str(),0755);
+	mkdir(Path.c_str(),0755);
+}
+
+void MetalSetCacheDirectory(FMetalBackend* B,const char* Directory)
 {
 	@autoreleasepool
 	{
-		const char*		Sources[2] = { VertexMSL, FragmentMSL };
-		id<MTLFunction>	Functions[2];
-		MTLCompileOptions* Options = [MTLCompileOptions new];
-		Options.mathMode = MTLMathModeSafe;
-		for( int i=0; i<2; i++ )
+		B->CacheDirectory = Directory;
+		MakeDirectories(B->CacheDirectory);
+		NSURL* URL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(B->CacheDirectory + "/Pipelines.metalarchive").c_str()]];
+		MTLBinaryArchiveDescriptor* Desc = [MTLBinaryArchiveDescriptor new];
+		Desc.url = [[NSFileManager defaultManager] fileExistsAtPath:URL.path] ? URL : nil;
+		NSError* Failure = nil;
+		B->Archive = [B->Device newBinaryArchiveWithDescriptor:Desc error:&Failure];
+		// Another OS or GPU wrote it, start over.
+		if( !B->Archive && Desc.url )
 		{
-			NSError* Failure = nil;
-			id<MTLLibrary> Library = [B->Device newLibraryWithSource:[NSString stringWithUTF8String:Sources[i]] options:Options error:&Failure];
-			Functions[i] = Library ? [Library newFunctionWithName:@"main0"] : nil;
-			if( !Functions[i] )
-			{
-				snprintf(Error,ErrorSize,"%s shader: %s",i ? "Fragment" : "Vertex",Failure ? Failure.localizedDescription.UTF8String : "no main0");
-				return nullptr;
-			}
+			Desc.url = nil;
+			B->Archive = [B->Device newBinaryArchiveWithDescriptor:Desc error:&Failure];
 		}
-		FMetalProgram* Program = new FMetalProgram;
-		Program->Vertex		= Functions[0];
-		Program->Fragment	= Functions[1];
-		Program->Attributes	= 0;
-		for( MTLVertexAttribute* Attribute in Functions[0].vertexAttributes )
-			if( Attribute.active && Attribute.attributeIndex < METAL_MAX_ATTRIBUTES )
-				Program->Attributes |= 1u << Attribute.attributeIndex;
-		return Program;
+		B->ArchiveChanged = false;
 	}
+}
+
+void MetalSaveCache(FMetalBackend* B)
+{
+	if( !B->Archive || !B->ArchiveChanged )
+		return;
+	@autoreleasepool
+	{
+		NSURL* URL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:(B->CacheDirectory + "/Pipelines.metalarchive").c_str()]];
+		NSError* Failure = nil;
+		if( [B->Archive serializeToURL:URL error:&Failure] )
+			B->ArchiveChanged = false;
+		else
+			NSLog(@"MetalDrv: saving the pipeline archive failed: %@",Failure.localizedDescription);
+	}
+}
+
+// A cache file holds the result's fixed part with its sources after it. Another build of the
+// translator has another struct size or tag in the name, see MetalDrv's BuildProgram.
+static const char CacheMagic[8] = { 'U','T','M','S','L','1','\n',0 };
+
+static bool LoadTranslation(const std::string& File,FMetalShaderResult* Result)
+{
+	FILE* In = fopen(File.c_str(),"rb");
+	if( !In )
+		return false;
+	char Magic[8];
+	unsigned Size = 0;
+	bool Ok = fread(Magic,1,8,In) == 8 && memcmp(Magic,CacheMagic,8) == 0
+		&& fread(&Size,sizeof(Size),1,In) == 1 && Size == sizeof(*Result)
+		&& fread(Result,sizeof(*Result),1,In) == 1;
+	for( int Stage=0; Stage<MSS_Max; Stage++ )
+		Result->Source[Stage] = nullptr;
+	for( int Stage=0; Ok && Stage<MSS_Max; Stage++ )
+	{
+		unsigned Length = 0;
+		Ok = fread(&Length,sizeof(Length),1,In) == 1 && Length < (64u << 20);
+		if( Ok )
+		{
+			Result->Source[Stage] = (char*)malloc(Length + 1);
+			Ok = fread(Result->Source[Stage],1,Length,In) == Length;
+			Result->Source[Stage][Length] = 0;
+		}
+	}
+	fclose(In);
+	if( !Ok )
+		MetalFreeShaderResult(Result);
+	return Ok;
+}
+
+static void SaveTranslation(const std::string& File,const FMetalShaderResult* Result)
+{
+	// Written beside it and renamed, so a run that stops halfway leaves no broken file.
+	std::string Temporary = File + ".tmp";
+	FILE* Out = fopen(Temporary.c_str(),"wb");
+	if( !Out )
+		return;
+	FMetalShaderResult Fixed = *Result;
+	for( int Stage=0; Stage<MSS_Max; Stage++ )
+		Fixed.Source[Stage] = nullptr;
+	unsigned Size = sizeof(Fixed);
+	bool Ok = fwrite(CacheMagic,1,8,Out) == 8 && fwrite(&Size,sizeof(Size),1,Out) == 1 && fwrite(&Fixed,sizeof(Fixed),1,Out) == 1;
+	for( int Stage=0; Ok && Stage<MSS_Max; Stage++ )
+	{
+		unsigned Length = (unsigned)strlen(Result->Source[Stage]);
+		Ok = fwrite(&Length,sizeof(Length),1,Out) == 1 && fwrite(Result->Source[Stage],1,Length,Out) == Length;
+	}
+	Ok = fclose(Out) == 0 && Ok;
+	if( Ok )
+		rename(Temporary.c_str(),File.c_str());
+	else
+		remove(Temporary.c_str());
+}
+
+FMetalProgram* MetalStartProgram(FMetalBackend* B,const char* VertexGLSL,const char* FragmentGLSL,const char* const* Attributes,int NumAttributes,unsigned FragmentOutputs,const char* CacheFile)
+{
+	std::shared_ptr<FMetalProgramState> S = std::make_shared<FMetalProgramState>();
+	S->Done = dispatch_semaphore_create(0);
+	memset(&S->Layout,0,sizeof(S->Layout));
+	FMetalProgram* Program = new FMetalProgram;
+	Program->S = S;
+
+	std::string Vertex(VertexGLSL), Fragment(FragmentGLSL), File(CacheFile ? CacheFile : "");
+	std::vector<std::string> Names(Attributes,Attributes + NumAttributes);
+	id<MTLDevice> Device = B->Device;
+	dispatch_group_async(B->Compiles,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+		@autoreleasepool
+		{
+			FMetalShaderResult* Result = new FMetalShaderResult;
+			bool Ok = File.size() && LoadTranslation(File,Result);
+			if( !Ok )
+			{
+				std::vector<const char*> Pointers;
+				for( const std::string& Name : Names )
+					Pointers.push_back(Name.c_str());
+				Ok = MetalTranslateShaders(Vertex.c_str(),Fragment.c_str(),Pointers.data(),(int)Pointers.size(),FragmentOutputs,Result);
+				if( Ok && File.size() )
+					SaveTranslation(File,Result);
+				else if( !Ok )
+					snprintf(S->Error,sizeof(S->Error),"%s",Result->Error);
+			}
+			if( Ok )
+			{
+				// The OS keeps compiled functions by their source, later runs find them there.
+				MTLCompileOptions* Options = [MTLCompileOptions new];
+				Options.mathMode = MTLMathModeSafe;
+				id<MTLFunction> Functions[2];
+				for( int i=0; Ok && i<2; i++ )
+				{
+					NSError* Failure = nil;
+					id<MTLLibrary> Library = [Device newLibraryWithSource:[NSString stringWithUTF8String:Result->Source[i]] options:Options error:&Failure];
+					Functions[i] = Library ? [Library newFunctionWithName:@"main0"] : nil;
+					if( !Functions[i] )
+					{
+						snprintf(S->Error,sizeof(S->Error),"%s shader: %s",i ? "Fragment" : "Vertex",Failure ? Failure.localizedDescription.UTF8String : "no main0");
+						Ok = false;
+					}
+				}
+				if( Ok )
+				{
+					S->Vertex	= Functions[0];
+					S->Fragment	= Functions[1];
+					for( MTLVertexAttribute* Attribute in Functions[0].vertexAttributes )
+						if( Attribute.active && Attribute.attributeIndex < METAL_MAX_ATTRIBUTES )
+							S->Attributes |= 1u << Attribute.attributeIndex;
+				}
+				MetalFreeShaderResult(Result);
+				S->Layout = *Result;
+			}
+			delete Result;
+			S->Status.store(Ok ? 1 : -1,std::memory_order_release);
+			dispatch_semaphore_signal(S->Done);
+		}
+	});
+	return Program;
+}
+
+int MetalProgramReady(FMetalProgram* Program,bool Wait)
+{
+	int Status = Program->S->Status.load(std::memory_order_acquire);
+	if( Status == 0 && Wait )
+	{
+		// Signalled again, so the next wait does not block.
+		dispatch_semaphore_wait(Program->S->Done,DISPATCH_TIME_FOREVER);
+		dispatch_semaphore_signal(Program->S->Done);
+		Status = Program->S->Status.load(std::memory_order_acquire);
+	}
+	return Status;
+}
+
+const FMetalShaderResult* MetalProgramLayout(FMetalProgram* Program)
+{
+	return &Program->S->Layout;
+}
+
+const char* MetalProgramError(FMetalProgram* Program)
+{
+	return Program->S->Error;
 }
 
 void MetalReleaseProgram(FMetalProgram* Program)
@@ -455,7 +633,7 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 	memset(&Key,0,sizeof(Key));
 	Key.Program = D->Program;
 	for( int i=0; i<METAL_MAX_ATTRIBUTES; i++ )
-		if( D->Program->Attributes & (1u << i) )
+		if( D->Program->S->Attributes & (1u << i) )
 			Key.Attributes[i] = D->Attributes[i];
 	for( int i=0; i<D->NumStreams; i++ )
 	{
@@ -474,13 +652,13 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 	@autoreleasepool
 	{
 		MTLRenderPipelineDescriptor* Desc = [MTLRenderPipelineDescriptor new];
-		Desc.vertexFunction		= D->Program->Vertex;
-		Desc.fragmentFunction	= D->Program->Fragment;
+		Desc.vertexFunction		= D->Program->S->Vertex;
+		Desc.fragmentFunction	= D->Program->S->Fragment;
 		MTLVertexDescriptor* Vertex = [MTLVertexDescriptor vertexDescriptor];
 		bool UsesDefaults = false;
 		for( int i=0; i<METAL_MAX_ATTRIBUTES; i++ )
 		{
-			if( !(D->Program->Attributes & (1u << i)) )
+			if( !(D->Program->S->Attributes & (1u << i)) )
 				continue;
 			const FMetalVertexAttribute& A = Key.Attributes[i];
 			if( A.Format == MVF_None || A.Stream >= D->NumStreams )
@@ -522,10 +700,15 @@ static id<MTLRenderPipelineState> Pipeline(FMetalBackend* B,const FMetalDraw* D)
 		}
 		Desc.depthAttachmentPixelFormat		= MTLPixelFormatDepth32Float_Stencil8;
 		Desc.stencilAttachmentPixelFormat	= MTLPixelFormatDepth32Float_Stencil8;
+		// A state a former run compiled comes out of the archive.
+		if( B->Archive )
+			Desc.binaryArchives = @[B->Archive];
 		NSError* Failure = nil;
 		id<MTLRenderPipelineState> State = [B->Device newRenderPipelineStateWithDescriptor:Desc error:&Failure];
 		if( !State )
 			NSLog(@"MetalDrv: pipeline failed: %@",Failure.localizedDescription);
+		else if( B->Archive && [B->Archive addRenderPipelineFunctionsWithDescriptor:Desc error:&Failure] )
+			B->ArchiveChanged = true;
 		B->Pipelines[Bytes] = State;
 		return State;
 	}
@@ -551,7 +734,7 @@ static id<MTLSamplerState> Sampler(FMetalBackend* B,unsigned Flags)
 
 void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
 {
-	if( !B->Commands || !D->Program || D->Count <= 0 )
+	if( !B->Commands || !D->Program || D->Count <= 0 || D->Program->S->Status.load(std::memory_order_acquire) != 1 )
 		return;
 	id<MTLRenderPipelineState> State = Pipeline(B,D);
 	if( !State )
