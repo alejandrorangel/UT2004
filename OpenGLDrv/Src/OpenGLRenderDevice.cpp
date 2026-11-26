@@ -385,7 +385,7 @@ UBOOL UOpenGLRenderDevice::InitContext()
 		glVertexAttribDivisor(GLA_Instance0 + i,1);
 	glGenBuffers(1,&SceneBuffer);
 	glBindBuffer(GL_UNIFORM_BUFFER,SceneBuffer);
-	glBufferData(GL_UNIFORM_BUFFER,sizeof(FOpenGLSceneBlock),NULL,GL_DYNAMIC_DRAW);
+	glBufferData(GL_UNIFORM_BUFFER,sizeof(FGLSLSceneBlock),NULL,GL_DYNAMIC_DRAW);
 	glBindBufferBase(GL_UNIFORM_BUFFER,0,SceneBuffer);
 
 	glPixelStorei(GL_UNPACK_ALIGNMENT,1);

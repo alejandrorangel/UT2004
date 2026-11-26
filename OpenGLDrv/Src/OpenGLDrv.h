@@ -20,7 +20,7 @@ enum
 	OGL_MAX_TEXTURES	= GLSL_MAX_TEXTURES,
 	OGL_MAX_MATRICES	= GLSL_MAX_MATRICES,
 	OGL_MAX_CONSTANTS	= GLSL_MAX_CONSTANTS,
-	OGL_MAX_LIGHTS		= 8,
+	OGL_MAX_LIGHTS		= GLSL_MAX_LIGHTS,
 	OGL_MAX_STREAMS		= 8,
 	OGL_MAX_QUADS		= 5461,
 };
@@ -154,31 +154,6 @@ struct FOpenGLMaterialState : public FGLSLMaterialState
 	void Reset();
 };
 
-struct FOpenGLLight
-{
-	FPlane	Position;	// W is the radius.
-	FPlane	Direction;
-	FPlane	Color;
-	FPlane	Params;		// X is the type, Y the spot cone sine.
-};
-
-// Layout of the std140 Scene block in the shaders.
-struct FOpenGLSceneBlock
-{
-	FMatrix	WorldToCamera,
-			CameraToScreen;
-	FPlane	ClipAdjust,
-			Fog,
-			FogColor,
-			Ambient,
-			Options,		// X dynamic lights, Y static lighting, Z 2x lighting, W the frame's seed of the foliage fade noise.
-			FogUp;			// World up in camera space, for the volumetric fog's height. W is 1 in the world framebuffer.
-	FPlane	LightPosition[OGL_MAX_LIGHTS],
-			LightDirection[OGL_MAX_LIGHTS],
-			LightColor[OGL_MAX_LIGHTS],
-			LightParams[OGL_MAX_LIGHTS];
-};
-
 // What the volumetric fog pass needs from the CPU. Positions and directions are in camera space.
 struct FOpenGLFogLights
 {
@@ -240,7 +215,7 @@ public:
 		FOpenGLTexture*		Lightmap;
 		FSphere				LitSphere;
 		FColor				AmbientLightColor;
-		FOpenGLLight			Lights[OGL_MAX_LIGHTS];
+		FGLSLLight			Lights[OGL_MAX_LIGHTS];
 		UBOOL				LightEnabled[OGL_MAX_LIGHTS];
 
 		UBOOL				FogEnabled;
@@ -531,7 +506,7 @@ class UOpenGLRenderDevice : public URenderDevice
 		UBOOL			Instanced;
 		UBOOL			Attributes[GLA_Max],
 						BlackDiffuse;
-		FOpenGLSceneBlock	Scene;
+		FGLSLSceneBlock	Scene;
 		UBOOL			Valid;
 	} GL;
 

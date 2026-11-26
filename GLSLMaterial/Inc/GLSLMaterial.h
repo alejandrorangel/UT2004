@@ -12,6 +12,7 @@ enum
 	GLSL_MAX_TEXTURES	= 16,
 	GLSL_MAX_MATRICES	= 8,
 	GLSL_MAX_CONSTANTS	= 8,
+	GLSL_MAX_LIGHTS		= 8,
 };
 
 // The share of the distance fog at X from its start to its end. It builds up exponentially like real
@@ -91,6 +92,35 @@ struct FGLSLMaterialState
 
 	void Reset();
 };
+
+// A dynamic light as the shaders take it.
+struct FGLSLLight
+{
+	FPlane	Position;	// W is the radius.
+	FPlane	Direction;
+	FPlane	Color;
+	FPlane	Params;		// X is the type, Y the spot cone sine.
+};
+
+// Layout of the std140 Scene block in the shaders.
+struct FGLSLSceneBlock
+{
+	FMatrix	WorldToCamera,
+			CameraToScreen;
+	FPlane	ClipAdjust,
+			Fog,
+			FogColor,
+			Ambient,
+			Options,		// X dynamic lights, Y static lighting, Z 2x lighting, W the frame's seed of the foliage fade noise.
+			FogUp;			// World up in camera space, for the volumetric fog's height. W is 1 in the world framebuffer.
+	FPlane	LightPosition[GLSL_MAX_LIGHTS],
+			LightDirection[GLSL_MAX_LIGHTS],
+			LightColor[GLSL_MAX_LIGHTS],
+			LightParams[GLSL_MAX_LIGHTS];
+};
+
+// The light as SampleIntensity in the shaders lights with it, for SetLight.
+FGLSLLight GLSLLight(FDynamicLight* Light,FLOAT Scale,const FSphere& LitSphere);
 
 // The device's render state the program depends on.
 struct FGLSLMaterialInput

@@ -274,27 +274,7 @@ void FOpenGLRenderInterface::SetLight(INT LightIndex,FDynamicLight* Light,FLOAT 
 	if( InWorld && Light->Actor && Light->Actor->LightRenderData == Light )
 		WorldLights.AddUniqueItem(Light);
 
-	BYTE	Effect = Light->Actor ? Light->Actor->LightEffect : LE_None;
-	FLOAT	Type;
-	if( Effect == LE_Sunlight )
-		Type = 0.f;
-	else if( Effect == LE_QuadraticNonIncidence || CurrentState->LitSphere.W == -1.f )
-		Type = 3.f;
-	else if( Effect == LE_Cylinder )
-		Type = 1.f;
-	else if( Effect == LE_NonIncidence )
-		Type = 2.f;
-	else if( Effect == LE_Spotlight || Effect == LE_StaticSpot )
-		Type = 5.f;
-	else
-		Type = 4.f;
-
-	FLOAT		Brightness = Light->Alpha * Scale * (Effect == LE_Negative ? -1.f : 1.f);
-	FOpenGLLight&	Out = CurrentState->Lights[LightIndex];
-	Out.Position	= FPlane(Light->Position,Light->Radius);
-	Out.Direction	= FPlane(Light->Direction,0.f);
-	Out.Color		= FPlane(Light->Color.X * Brightness,Light->Color.Y * Brightness,Light->Color.Z * Brightness,0.f);
-	Out.Params		= FPlane(Type,Light->Actor ? 1.f - Light->Actor->LightCone / 256.f : 0.f,0.f,0.f);
+	CurrentState->Lights[LightIndex] = GLSLLight(Light,Scale,CurrentState->LitSphere);
 }
 
 void FOpenGLRenderInterface::SetDistanceFog(UBOOL Enable,FLOAT FogStart,FLOAT FogEnd,FColor Color)
@@ -600,7 +580,7 @@ void FOpenGLRenderInterface::Commit()
 
 	RenDev->UseProgram(Program->Program);
 
-	FOpenGLSceneBlock	Scene;
+	FGLSLSceneBlock	Scene;
 	FLOAT			Flip = S->RenderTarget ? -1.f : 1.f;
 	appMemzero(&Scene,sizeof(Scene));
 	Scene.WorldToCamera		= S->WorldToCamera;
