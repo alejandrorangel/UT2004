@@ -18,6 +18,9 @@ FOpenGLRenderInterface::FOpenGLRenderInterface(UOpenGLRenderDevice* InRenDev)
 	S.Material.Reset();
 }
 
+// EGLSLBlend as GL factors.
+static const GLenum GLBlend[] = { GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_COLOR };
+
 void FOpenGLRenderInterface::Locked(UViewport* InViewport)
 {
 	Viewport = InViewport;
@@ -592,7 +595,7 @@ void FOpenGLRenderInterface::Commit()
 	// Labels the level draws over itself stay out of its post processing, like the HUD. The overlay
 	// keeps premultiplied alpha, which holds blending over and adding but not multiplying.
 	UBOOL ToOverlay = InWorld && !ViewModel && WorldDrawn && !Perspective && !S->RenderTarget
-		&& (M.DstBlend == GL_ONE_MINUS_SRC_ALPHA || M.DstBlend == GL_ONE);
+		&& (M.DstBlend == GB_OneMinusSrcAlpha || M.DstBlend == GB_One);
 	CommitTarget(this,S,ToOverlay);
 
 	RenDev->UseProgram(Program->Program);
@@ -677,7 +680,8 @@ void FOpenGLRenderInterface::Commit()
 
 	for( INT i=0; i<M.NumTextures; i++ )
 	{
-		FOpenGLTexture*	Texture = M.Textures[i];
+		// Only CacheTexture fills the slots, with this device's textures.
+		FOpenGLTexture*	Texture = static_cast<FOpenGLTexture*>(M.Textures[i]);
 		GLuint			Name = Texture ? Texture->Texture : 0;
 		GLenum			Target = Texture ? Texture->Target : GL_TEXTURE_2D;
 		if( GL.Textures[i] != Name || GL.TextureTargets[i] != Target )
@@ -695,26 +699,26 @@ void FOpenGLRenderInterface::Commit()
 		}
 	}
 
-	UBOOL Blend = !(M.SrcBlend == GL_ONE && M.DstBlend == GL_ZERO);
+	UBOOL Blend = !(M.SrcBlend == GB_One && M.DstBlend == GB_Zero);
 	// The world's alpha is the heat haze mask. Hot draws add to it and solid ones clear it, as the
 	// level's draw order may put the lava under a floor before the floor. Blended ones in front, like
 	// smoke, leave it. The mask covers every attachment, and of the blended draws only those that scale
 	// what is beneath them change the reflection's alpha, so they keep writing.
-	UBOOL Scales = M.DstBlend == GL_SRC_COLOR || (M.SrcBlend == GL_ZERO && M.DstBlend == GL_ONE_MINUS_SRC_COLOR);
+	UBOOL Scales = M.DstBlend == GB_SrcColor || (M.SrcBlend == GB_Zero && M.DstBlend == GB_OneMinusSrcColor);
 	RenDev->SetAlphaMask(!WorldTarget || !RenDev->HeatHaze || M.Heat || !Blend || Scales);
 	SetCap(GL_BLEND,Blend,GL.Blend);
 	if( Blend && ToOverlay )
 	{
 		// Adding leaves what is beneath visible.
-		UBOOL Covers = M.DstBlend != GL_ONE;
-		glBlendFuncSeparate(M.SrcBlend,M.DstBlend,Covers ? GL_ONE : GL_ZERO,Covers ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
+		UBOOL Covers = M.DstBlend != GB_One;
+		glBlendFuncSeparate(GLBlend[M.SrcBlend],GLBlend[M.DstBlend],Covers ? GL_ONE : GL_ZERO,Covers ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
 		GL.SrcBlend = GL.DstBlend = (GLenum)-1;
 	}
-	else if( Blend && (GL.SrcBlend != M.SrcBlend || GL.DstBlend != M.DstBlend) )
+	else if( Blend && (GL.SrcBlend != GLBlend[M.SrcBlend] || GL.DstBlend != GLBlend[M.DstBlend]) )
 	{
-		glBlendFunc(M.SrcBlend,M.DstBlend);
-		GL.SrcBlend = M.SrcBlend;
-		GL.DstBlend = M.DstBlend;
+		GL.SrcBlend = GLBlend[M.SrcBlend];
+		GL.DstBlend = GLBlend[M.DstBlend];
+		glBlendFunc(GL.SrcBlend,GL.DstBlend);
 	}
 
 	GLenum DepthFunc = M.ZTest ? GL_LEQUAL : GL_ALWAYS;

@@ -8,7 +8,7 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
-#include "Engine.h"
+#include "GLSLMaterial.h"
 
 class UOpenGLRenderDevice;
 
@@ -17,9 +17,9 @@ class UOpenGLRenderDevice;
 
 enum
 {
-	OGL_MAX_TEXTURES	= 16,
-	OGL_MAX_MATRICES	= 8,
-	OGL_MAX_CONSTANTS	= 8,
+	OGL_MAX_TEXTURES	= GLSL_MAX_TEXTURES,
+	OGL_MAX_MATRICES	= GLSL_MAX_MATRICES,
+	OGL_MAX_CONSTANTS	= GLSL_MAX_CONSTANTS,
 	OGL_MAX_LIGHTS		= 8,
 	OGL_MAX_STREAMS		= 8,
 	OGL_MAX_QUADS		= 5461,
@@ -30,25 +30,6 @@ enum
 #define FOG_TILE		32	// Octahedral distance map of a light, in texels.
 #define FOG_ATLAS_TILES	16	// Tiles across the atlas.
 #define FOG_SUN_SIZE	64
-
-// The share of the distance fog at X from its start to its end. It builds up exponentially like real
-// fog and ramps in after the start so there is no visible edge, yet still covers everything at the
-// end, where the level is culled. FogAt is the share at camera space P, for the scene block's Fog.
-// Volumetric fog is thinner upward and thicker downward.
-#define OGL_FOG_AMOUNT \
-	"float FogAmount(float X, float Density)\n" \
-	"{\n" \
-	"	float Depth = X < 0.3 ? 5.0 * X * X : 3.0 * X - 0.45;\n" \
-	"	return (1.0 - exp(-Density * Depth)) / (1.0 - exp(-Density * 2.55));\n" \
-	"}\n" \
-	"float FogAt(vec3 P, vec3 Up, vec4 Fog)\n" \
-	"{\n" \
-	"	if (Fog.z < 0.5)\n" \
-	"		return 0.0;\n" \
-	"	float Dist = length(P);\n" \
-	"	float X = clamp((Dist - Fog.x) / (Fog.y - Fog.x), 0.0, 1.0);\n" \
-	"	return Fog.w > 0.5 ? FogAmount(X, exp2(-1.5 * dot(P, Up) / max(Dist, 1.0))) : X;\n" \
-	"}\n"
 
 enum EOpenGLAttribute
 {
@@ -72,7 +53,7 @@ public:
 	virtual ~FOpenGLResource();
 };
 
-class FOpenGLTexture : public FOpenGLResource
+class FOpenGLTexture : public FOpenGLResource, public FGLSLTexture
 {
 public:
 	GLuint	Texture;
@@ -89,6 +70,7 @@ public:
 	virtual ~FOpenGLTexture();
 
 	void Cache(FBaseTexture* Source);
+	virtual UBOOL IsCubemap() const { return Target == GL_TEXTURE_CUBE_MAP; }
 
 private:
 	void Release();
@@ -165,37 +147,9 @@ struct FOpenGLProgram
 	FLOAT			SentAlphaRef;
 };
 
-enum EOpenGLSamplerFlags
-{
-	GSF_ClampU		= 1,
-	GSF_ClampV		= 2,
-	GSF_Mipmapped	= 4,
-	GSF_Nearest		= 8,	// Depth textures are incomplete with linear filtering.
-	GSF_Isotropic	= 16,	// Anisotropic taps reach the filler around an atlas rectangle.
-};
-
-struct FOpenGLMaterialState
+struct FOpenGLMaterialState : public FGLSLMaterialState
 {
 	FOpenGLProgram*	Program;
-	INT				NumTextures,
-					NumMatrices,
-					NumConstants;
-	FOpenGLTexture*	Textures[OGL_MAX_TEXTURES];
-	BYTE			SamplerFlags[OGL_MAX_TEXTURES];
-	FMatrix			Matrices[OGL_MAX_MATRICES];
-	FPlane			Constants[OGL_MAX_CONSTANTS];
-	INT				GlobalColorConstant;	// The constant SetGlobalColor replaces, or INDEX_NONE.
-	GLenum			SrcBlend,
-					DstBlend;
-	UBOOL			AlphaTest;
-	FLOAT			AlphaRef;
-	UBOOL			ZWrite,
-					ZTest,
-					TwoSided,
-					Beam,			// A fake light shaft, drawn after the rest of the level.
-					Heat,			// Writes how hot it looks into the world's alpha, for the heat haze.
-					DepthPass,		// Blended without depth, drawn again into depth where mostly opaque, so the post process fog sees it.
-					Reflectivity;	// Blends its reflectivity into the reflection's alpha.
 
 	void Reset();
 };
@@ -248,7 +202,7 @@ struct FOpenGLStream
 	FVertexComponent	Components[MAX_VERTEX_COMPONENTS];
 };
 
-class FOpenGLRenderInterface : public FRenderInterface
+class FOpenGLRenderInterface : public FRenderInterface, public FGLSLMaterialHost
 {
 public:
 	struct FSavedState
@@ -405,7 +359,8 @@ public:
 	virtual void DrawDynQuads(INT NumPrimitives);
 	virtual void DrawQuads(INT FirstVertex,INT NumPrimitives);
 
-	FOpenGLTexture* CacheTexture(FBaseTexture* Texture);
+	// FGLSLMaterialHost interface.
+	virtual FOpenGLTexture* CacheTexture(FBaseTexture* Texture);
 
 private:
 	INT UseDynamicVertices(INT Offset,INT Stride,const FVertexComponent* Components,INT NumComponents);
@@ -422,7 +377,6 @@ private:
 };
 
 enum EOpenGLExtraTarget { EXTRA_Reflection, EXTRA_Albedo };
-enum EOpenGLHeat { HEAT_None, HEAT_Hot, HEAT_Lava };
 #define HEAT_BLASTS 4
 
 // A colour texture with optional depth and stencil and extra colour textures, the world's reflection and albedo.
@@ -632,8 +586,6 @@ private:
 	void ReleaseObjects();
 };
 
-extern const ANSICHAR* OpenGLVertexShader;
-extern const ANSICHAR* OpenGLFragmentPrologue;
 extern const ANSICHAR* FullscreenVertexShader;
 
 #define AUTO_INITIALIZE_REGISTRANTS_OPENGLDRV UOpenGLRenderDevice::StaticClass();

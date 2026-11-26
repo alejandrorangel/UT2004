@@ -174,7 +174,7 @@ static const ANSICHAR* OcclusionFragmentShader =
 // walls within the radius.
 static const ANSICHAR* IndirectFragmentShader =
 	POST_COMMON
-	OGL_FOG_AMOUNT
+	GLSL_FOG_AMOUNT
 	"uniform sampler2D Frame;\n"
 	"uniform vec3 Up, FogColor;\n"
 	"uniform vec4 Fog;\n"
@@ -255,7 +255,7 @@ static const ANSICHAR* IndirectFragmentShader =
 static const ANSICHAR* CompositeFragmentShader =
 	POST_COMMON
 	POST_FINISH
-	OGL_FOG_AMOUNT
+	GLSL_FOG_AMOUNT
 	"uniform sampler2D Frame, Occlusion, Reflection, Scattering, Indirect, Albedo;\n"
 	"uniform float Volumetric;\n"
 	"uniform vec3 Up, FogColor;\n"
@@ -471,7 +471,7 @@ static const ANSICHAR* VolumetricFragmentShader =
 	"uniform vec4 Sun, SunColor, SunU, SunV, SunAxis, Fog;\n"
 	"const float Tile = float(" STRINGIFY(FOG_TILE) "), Tiles = float(" STRINGIFY(FOG_ATLAS_TILES) ");\n"
 	"const int SunMask = " STRINGIFY(FOG_SUN_SIZE) " - 1;\n"
-	OGL_FOG_AMOUNT
+	GLSL_FOG_AMOUNT
 	"float Fogged(float Dist)\n"
 	"{\n"
 	"	return Fog.z < 0.5 ? 0.0 : FogAmount(clamp((Dist - Fog.x) / (Fog.y - Fog.x), 0.0, 1.0), 1.0);\n"

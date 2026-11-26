@@ -1,6 +1,11 @@
-#include "OpenGLDrv.h"
+// The fixed function drivers squeeze a material into a few texture stages and fall back to extra
+// passes or simpler materials when it does not fit. Here every material becomes one generated
+// program, so there are no stage limits, no fallbacks and a single pass. The equations follow
+// D3D9Drv, the renderer the content was made for.
 
-struct FOpenGLModifierInfo
+#include "GLSLMaterial.h"
+
+struct FGLSLModifierInfo
 {
 	UBOOL	ModifyTextureTransforms,
 			ModifyFramebufferBlending,
@@ -25,7 +30,7 @@ struct FOpenGLModifierInfo
 	UMaterial*	Opacity;
 	UBOOL		OpacityOverrideTexModifier;
 
-	FOpenGLModifierInfo()
+	FGLSLModifierInfo()
 	:	ModifyTextureTransforms(0), ModifyFramebufferBlending(0), ModifyColor(0), ModifyOpacity(0)
 	,	Matrix(FMatrix::Identity), TexCoordSource(TCS_Stream0), TexCoordCount(TCN_2DCoords), TexCoordProjected(0)
 	,	FrameBufferBlending(FB_Overwrite), ZWrite(1), ZTest(1), AlphaTest(0), TwoSided(0), AlphaRef(0)
@@ -86,7 +91,7 @@ static UBOOL HasName(const FString& Name,const TCHAR** Names,INT Count)
 	return 0;
 }
 
-static INT HeatKind(UOpenGLRenderDevice* RenDev,UMaterial* Material)
+static INT HeatKind(TMap<FName,BYTE>& HeatKinds,UMaterial* Material)
 {
 	// Particles and xEmitters pass one wrapper for every texture, so only what it wraps can be remembered.
 	for( INT i=0; i<8 && Material; i++ )
@@ -100,19 +105,19 @@ static INT HeatKind(UOpenGLRenderDevice* RenDev,UMaterial* Material)
 	}
 	if( !Material )
 		return HEAT_None;
-	if( BYTE* Known = RenDev->HeatKinds.Find(Material->GetFName()) )
+	if( BYTE* Known = HeatKinds.Find(Material->GetFName()) )
 		return *Known;
 	// Only its own name, a group called Lava also holds the rock around it.
 	FString	Name = FString(Material->GetName()).Caps();
 	BYTE	Kind = HasName(Name,ColdNames,ARRAY_COUNT(ColdNames)) ? HEAT_None
 				: HasName(Name,LavaNames,ARRAY_COUNT(LavaNames)) ? HEAT_Lava
 				: HasName(Name,HotNames,ARRAY_COUNT(HotNames)) ? HEAT_Hot : HEAT_None;
-	RenDev->HeatKinds.Set(Material->GetFName(),Kind);
+	HeatKinds.Set(Material->GetFName(),Kind);
 	return Kind;
 }
 
 // Strips the modifiers off a chain ending in a T and folds them into Info.
-template<class T,DWORD Type> static T* CheckMaterial(FLOAT Time,UMaterial* InMaterial,FOpenGLModifierInfo* Info=NULL)
+template<class T,DWORD Type> static T* CheckMaterial(FLOAT Time,UMaterial* InMaterial,FGLSLModifierInfo* Info=NULL)
 {
 	T* Material = MaterialCast<T,Type>(InMaterial);
 	if( Material )
@@ -179,12 +184,12 @@ template<class T,DWORD Type> static T* CheckMaterial(FLOAT Time,UMaterial* InMat
 // program key. The key holds the address of every code fragment emitted, plus the
 // few choices that change code outside them, so the GLSL text itself is only
 // formatted when a program has to be built.
-class FOpenGLCompiler
+class FGLSLMaterialCompiler
 {
 public:
-	FOpenGLRenderInterface*				RI;
-	FOpenGLRenderInterface::FSavedState*	S;
-	FOpenGLMaterialState&					State;
+	FGLSLMaterialHost&					Host;
+	const FGLSLMaterialInput&			S;
+	FGLSLMaterialState&					State;
 	TArray<BYTE>&						Key;
 	INT									KeyNum;		// Bytes of Key this walk wrote, Key keeps its allocation.
 	FString*							Code;
@@ -197,7 +202,7 @@ public:
 										Light;		// All lighting multiplied into the colour.
 	UBOOL								Beam;
 	INT									Heat;
-	UBOOL								Cube[OGL_MAX_TEXTURES];
+	UBOOL								Cube[GLSL_MAX_TEXTURES];
 	FString*							ErrorString;
 	UMaterial**							ErrorMaterial;
 
@@ -205,12 +210,12 @@ public:
 	enum EFog { FOG_Normal, FOG_Black, FOG_Grey, FOG_White };
 	INT		FogMode;
 
-	FOpenGLCompiler(FOpenGLRenderInterface* InRI,FOpenGLMaterialState& InState,TArray<BYTE>& InKey,FString* InCode,FString* InErrorString,UMaterial** InErrorMaterial)
-	:	RI(InRI), S(InRI->CurrentState), State(InState), Key(InKey), KeyNum(0), Code(InCode), NumTemps(0)
+	FGLSLMaterialCompiler(FGLSLMaterialHost& InHost,const FGLSLMaterialInput& InS,FGLSLMaterialState& InState,TArray<BYTE>& InKey,FString* InCode,FString* InErrorString,UMaterial** InErrorMaterial)
+	:	Host(InHost), S(InS), State(InState), Key(InKey), KeyNum(0), Code(InCode), NumTemps(0)
 	,	EnvSampled(0), ReflE(INDEX_NONE), ReflMask(INDEX_NONE), Lit(INDEX_NONE), Light(INDEX_NONE), Beam(0), Heat(HEAT_None)
 	,	ErrorString(InErrorString), ErrorMaterial(InErrorMaterial), FogMode(FOG_Normal)
 	{
-		Time = RI->Viewport->Actor ? RI->Viewport->Actor->Level->TimeSeconds : 0.f;
+		Time = S.Viewport->Actor ? S.Viewport->Actor->Level->TimeSeconds : 0.f;
 		appMemzero(Cube,sizeof(Cube));
 	}
 
@@ -256,7 +261,7 @@ public:
 
 	INT AddMatrix(const FMatrix& Matrix)
 	{
-		if( State.NumMatrices >= OGL_MAX_MATRICES )
+		if( State.NumMatrices >= GLSL_MAX_MATRICES )
 			return Fail(TEXT("Too many texture transforms"),NULL);
 		State.Matrices[State.NumMatrices] = Matrix;
 		return State.NumMatrices++;
@@ -264,7 +269,7 @@ public:
 
 	INT Constant(FPlane Value,UBOOL GlobalColor=0)
 	{
-		if( State.NumConstants >= OGL_MAX_CONSTANTS )
+		if( State.NumConstants >= GLSL_MAX_CONSTANTS )
 			return Fail(TEXT("Too many constant colours"),NULL);
 		INT Slot = State.NumConstants++;
 		State.Constants[Slot] = Value;
@@ -276,7 +281,7 @@ public:
 	}
 
 	// Texture coordinates as D3D's fixed function texture transforms produce them.
-	INT TexCoord(const FOpenGLModifierInfo& Mod)
+	INT TexCoord(const FGLSLModifierInfo& Mod)
 	{
 		BYTE Source = Mod.ModifyTextureTransforms ? Mod.TexCoordSource : TCS_Stream0;
 		UBOOL UseMatrix = Mod.ModifyTextureTransforms && (Mod.Matrix != FMatrix::Identity || Mod.TexCoordProjected);
@@ -308,7 +313,7 @@ public:
 			{
 				Emit(TEXT("\tvec4 r%i = vec4(ProbeReflection(), 1.0);\n"),T);
 				// Same transform as D3D9Drv, which applies the transposed world to texture matrix.
-				Matrix = (S->WorldToCamera * Mod.Matrix).Transpose();
+				Matrix = (S.WorldToCamera * Mod.Matrix).Transpose();
 				UseMatrix = 1;
 			}
 		}
@@ -327,13 +332,13 @@ public:
 		return T;
 	}
 
-	INT SampleTexture(FOpenGLTexture* Texture,BYTE UClamp,BYTE VClamp,const FOpenGLModifierInfo& Mod,UBOOL Detail=0)
+	INT SampleTexture(FGLSLTexture* Texture,BYTE UClamp,BYTE VClamp,const FGLSLModifierInfo& Mod,UBOOL Detail=0)
 	{
-		if( State.NumTextures >= OGL_MAX_TEXTURES )
+		if( State.NumTextures >= GLSL_MAX_TEXTURES )
 			return Fail(TEXT("Too many textures"),NULL);
 		INT Unit = State.NumTextures++;
 		State.Textures[Unit] = Texture;
-		Cube[Unit] = Texture && Texture->Target == GL_TEXTURE_CUBE_MAP;
+		Cube[Unit] = Texture && Texture->IsCubemap();
 		State.SamplerFlags[Unit] = Cube[Unit] ? (GSF_ClampU | GSF_ClampV) : ((UClamp == TC_Clamp ? GSF_ClampU : 0) | (VClamp == TC_Clamp ? GSF_ClampV : 0));
 		K(Cube[Unit]);
 
@@ -354,10 +359,10 @@ public:
 	// Three samples along the world axes, weighted by how squarely the surface faces each.
 	INT SampleTriplanar(UTriplanarBitmapMaterial* Bitmap)
 	{
-		if( State.NumTextures >= OGL_MAX_TEXTURES )
+		if( State.NumTextures >= GLSL_MAX_TEXTURES )
 			return Fail(TEXT("Too many textures"),NULL);
 		INT Unit = State.NumTextures++;
-		State.Textures[Unit] = RI->CacheTexture(Bitmap->GetRenderInterface());
+		State.Textures[Unit] = Host.CacheTexture(Bitmap->GetRenderInterface());
 		Cube[Unit] = 0;
 		State.SamplerFlags[Unit] = 0;
 		K(Cube[Unit]);
@@ -378,16 +383,16 @@ public:
 		return T;
 	}
 
-	INT Sample(UBitmapMaterial* Bitmap,const FOpenGLModifierInfo& Mod,UBOOL Detail=0)
+	INT Sample(UBitmapMaterial* Bitmap,const FGLSLModifierInfo& Mod,UBOOL Detail=0)
 	{
 		if( UTriplanarBitmapMaterial* Triplanar = Cast<UTriplanarBitmapMaterial>(Bitmap) )
 			return SampleTriplanar(Triplanar);
-		UBitmapMaterial* Current = Bitmap->Get(RI->Viewport->CurrentTime,RI->Viewport);
+		UBitmapMaterial* Current = Bitmap->Get(S.Viewport->CurrentTime,S.Viewport);
 		FBaseTexture* Base = Current ? Current->GetRenderInterface() : NULL;
-		return SampleTexture(Base ? RI->CacheTexture(Base) : NULL,Bitmap->UClampMode,Bitmap->VClampMode,Mod,Detail);
+		return SampleTexture(Base ? Host.CacheTexture(Base) : NULL,Bitmap->UClampMode,Bitmap->VClampMode,Mod,Detail);
 	}
 
-	INT Combined(UMaterial* InMaterial,FOpenGLModifierInfo Mod)
+	INT Combined(UMaterial* InMaterial,FGLSLModifierInfo Mod)
 	{
 		UVertexColor*		VertexColor;
 		UConstantMaterial*	ConstantMaterial;
@@ -415,7 +420,7 @@ public:
 		return Fail(TEXT("Only bitmaps, constants, vertex colours and combiners can be combined"),InMaterial);
 	}
 
-	INT CombinerMaterial(UCombiner* Combiner,const FOpenGLModifierInfo& Mod)
+	INT CombinerMaterial(UCombiner* Combiner,const FGLSLModifierInfo& Mod)
 	{
 		if( !Combiner->Material1 )
 			return Fail(TEXT("Combiner must specify Material1"),Combiner);
@@ -522,9 +527,9 @@ public:
 		}
 		if( Lightmap )
 		{
-			FOpenGLModifierInfo Mod;
+			FGLSLModifierInfo Mod;
 			Mod.SetSource(TCS_Stream1,FMatrix::Identity);
-			INT LM = SampleTexture(S->Lightmap,TC_Clamp,TC_Clamp,Mod);
+			INT LM = SampleTexture(S.Lightmap,TC_Clamp,TC_Clamp,Mod);
 			if( LM == INDEX_NONE )
 				return INDEX_NONE;
 			State.SamplerFlags[State.NumTextures - 1] |= GSF_Isotropic;
@@ -539,7 +544,7 @@ public:
 		return C;
 	}
 
-	INT ApplyDetail(INT C,UMaterial* DetailMaterial,FLOAT Scale,FOpenGLModifierInfo Mod)
+	INT ApplyDetail(INT C,UMaterial* DetailMaterial,FLOAT Scale,FGLSLModifierInfo Mod)
 	{
 		if( !DetailMaterial )
 			return C;
@@ -555,25 +560,25 @@ public:
 		return C;
 	}
 
-	void SetBlend(GLenum Src,GLenum Dst,INT Fog)
+	void SetBlend(BYTE Src,BYTE Dst,INT Fog)
 	{
 		State.SrcBlend	= Src;
 		State.DstBlend	= Dst;
 		FogMode			= Fog;
 	}
 
-	void ApplyFinalBlend(const FOpenGLModifierInfo& Mod)
+	void ApplyFinalBlend(const FGLSLModifierInfo& Mod)
 	{
 		switch( Mod.FrameBufferBlending )
 		{
-		case FB_Overwrite:								SetBlend(GL_ONE,GL_ZERO,FOG_Normal); break;
-		case FB_AlphaBlend:								SetBlend(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,FOG_Normal); break;
-		case FB_AlphaModulate_MightNotFogCorrectly:		SetBlend(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,FOG_Black); break;
-		case FB_Modulate:								SetBlend(GL_DST_COLOR,GL_SRC_COLOR,FOG_Grey); break;
-		case FB_Translucent:							SetBlend(GL_ONE,GL_ONE_MINUS_SRC_COLOR,FOG_Black); break;
-		case FB_Darken:									SetBlend(GL_ZERO,GL_ONE_MINUS_SRC_COLOR,FOG_Black); break;
-		case FB_Brighten:								SetBlend(GL_SRC_ALPHA,GL_ONE,FOG_Black); break;
-		case FB_Invisible:								SetBlend(GL_ZERO,GL_ONE,FOG_Black); break;
+		case FB_Overwrite:								SetBlend(GB_One,GB_Zero,FOG_Normal); break;
+		case FB_AlphaBlend:								SetBlend(GB_SrcAlpha,GB_OneMinusSrcAlpha,FOG_Normal); break;
+		case FB_AlphaModulate_MightNotFogCorrectly:		SetBlend(GB_One,GB_OneMinusSrcAlpha,FOG_Black); break;
+		case FB_Modulate:								SetBlend(GB_DstColor,GB_SrcColor,FOG_Grey); break;
+		case FB_Translucent:							SetBlend(GB_One,GB_OneMinusSrcColor,FOG_Black); break;
+		case FB_Darken:									SetBlend(GB_Zero,GB_OneMinusSrcColor,FOG_Black); break;
+		case FB_Brighten:								SetBlend(GB_SrcAlpha,GB_One,FOG_Black); break;
+		case FB_Invisible:								SetBlend(GB_Zero,GB_One,FOG_Black); break;
 		}
 		State.ZWrite	= Mod.ZWrite;
 		State.ZTest		= Mod.ZTest;
@@ -583,12 +588,12 @@ public:
 	}
 
 	// The ColorModifier tint. D3D9Drv doubles it under 2x lighting and content is tuned to that.
-	INT ApplyColorModifier(INT C,const FOpenGLModifierInfo& Mod)
+	INT ApplyColorModifier(INT C,const FGLSLModifierInfo& Mod)
 	{
 		if( !Mod.ModifyColor )
 			return C;
-		if( Mod.AlphaBlend && State.SrcBlend == GL_ONE && State.DstBlend == GL_ZERO )
-			SetBlend(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,FogMode);
+		if( Mod.AlphaBlend && State.SrcBlend == GB_One && State.DstBlend == GB_Zero )
+			SetBlend(GB_SrcAlpha,GB_OneMinusSrcAlpha,FogMode);
 		State.TwoSided |= Mod.TwoSided;
 		INT Tint = Constant(Mod.Color.Plane(),1);
 		if( Tint == INDEX_NONE )
@@ -610,12 +615,12 @@ public:
 		K(Beam);
 		if( Beam )
 		{
-			if( State.SrcBlend == GL_SRC_ALPHA )
+			if( State.SrcBlend == GB_SrcAlpha )
 				Emit(TEXT("\tr%i.rgb *= r%i.a;\n"),C,C);
 			// Fading toward the silhouette makes the flat cone read as a volume, fading near the camera
 			// keeps it from popping when driving through it, and far away the boost would glare.
 			Emit(TEXT("\tr%i.rgb *= 1.2 * pow(abs(dot(normalize(mat3(WorldToCamera) * vWorldNormal), normalize(vCameraPos))), 1.5) * smoothstep(32.0, 160.0, length(vCameraPos)) * mix(1.0, 0.5, smoothstep(1500.0, 5000.0, length(vCameraPos)));\n"),C);
-			SetBlend(GL_ONE,GL_ONE,FOG_Black);
+			SetBlend(GB_One,GB_One,FOG_Black);
 			State.ZWrite	= 0;
 			State.TwoSided	= 1;
 			State.AlphaTest	= 0;
@@ -628,7 +633,7 @@ public:
 			// Multisampling smooths triangle edges, not the outline a plant's texture cuts. Its alpha becomes how
 			// much of the pixel the outline covers. A tree's leaves that only drop their clear texels blend
 			// softly from zero and have no outline to sharpen.
-			if( State.AlphaRef > 0.f && S->Instanced && State.SrcBlend == GL_SRC_ALPHA && State.DstBlend == GL_ONE_MINUS_SRC_ALPHA )
+			if( State.AlphaRef > 0.f && S.Instanced && State.SrcBlend == GB_SrcAlpha && State.DstBlend == GB_OneMinusSrcAlpha )
 			{
 				K(appRound(State.AlphaRef * 255.f));
 				Emit(TEXT("\tr%i.a = clamp((r%i.a - %f) / max(fwidth(r%i.a), 0.0001) + 0.5, 0.0, 1.0);\n"),C,C,State.AlphaRef,C);
@@ -640,8 +645,8 @@ public:
 		// Blended draws leave the reflection of the surface below. Modulating and darkening scale it like
 		// the colour, other blends keep it whole, as attachments share the blend and the alpha cannot
 		// both weight and hold the reflectivity.
-		UBOOL	Opaque = State.SrcBlend == GL_ONE && State.DstBlend == GL_ZERO && State.ZWrite,
-				Scales = State.DstBlend == GL_SRC_COLOR || (State.SrcBlend == GL_ZERO && State.DstBlend == GL_ONE_MINUS_SRC_COLOR);
+		UBOOL	Opaque = State.SrcBlend == GB_One && State.DstBlend == GB_Zero && State.ZWrite,
+				Scales = State.DstBlend == GB_SrcColor || (State.SrcBlend == GB_Zero && State.DstBlend == GB_OneMinusSrcColor);
 		if( Opaque && ReflE != INDEX_NONE )
 			Emit(TEXT("\tReflection = vec4(ApplyFog(r%i, vec3(0.0)), ApplyFog(vec3(r%i), vec3(0.0)).x);\n"),ReflE,ReflMask);
 		else if( Scales )
@@ -650,7 +655,7 @@ public:
 			Emit(TEXT("\tReflection = vec4(0.0);\n"));
 		// Dividing out the lighting in float keeps the albedo exact in the dark, where the bounce matters
 		// most, and keeps detail textures and tints. Lit layers blended over each other blend it alike.
-		UBOOL Layered = (State.SrcBlend == GL_SRC_ALPHA && State.DstBlend == GL_ONE_MINUS_SRC_ALPHA) || (State.SrcBlend == GL_ONE && State.DstBlend == GL_ONE);
+		UBOOL Layered = (State.SrcBlend == GB_SrcAlpha && State.DstBlend == GB_OneMinusSrcAlpha) || (State.SrcBlend == GB_One && State.DstBlend == GB_One);
 		K(Opaque | Scales << 1 | Layered << 2);
 		if( Light != INDEX_NONE && (Opaque || Layered) )
 			Emit(TEXT("\tAlbedo = vec4(ApplyFog(min(r%i.rgb / max(r%i, vec3(0.004)), 1.0), vec3(0.0)), r%i.a);\n"),C,Light,C);
@@ -663,19 +668,19 @@ public:
 		// is, and half so a whole floor of it stays calm. Its translucent layers are crust and flow
 		// drawn over rock as much as over lava, their coverage says nothing about heat. Where the alpha
 		// weights the blend of the other hot draws it stays, it is the coverage already.
-		UBOOL	Blended = !(State.SrcBlend == GL_ONE && State.DstBlend == GL_ZERO);
+		UBOOL	Blended = !(State.SrcBlend == GB_One && State.DstBlend == GB_Zero);
 		INT		Hot = Beam || Scales ? HEAT_None : Heat == HEAT_Hot ? (Blended || State.AlphaTest ? HEAT_Hot : HEAT_None)
 					: Heat == HEAT_Lava && !Blended ? HEAT_Lava : HEAT_None;
 		K(Hot);
 		State.Heat = Hot != HEAT_None;
-		if( Hot && State.SrcBlend != GL_SRC_ALPHA && State.DstBlend != GL_ONE_MINUS_SRC_ALPHA )
+		if( Hot && State.SrcBlend != GB_SrcAlpha && State.DstBlend != GB_OneMinusSrcAlpha )
 			Emit(Hot == HEAT_Lava ? TEXT("\tFragColor.a = mix(FragColor.a, 0.5 * smoothstep(0.4, 0.8, FragColor.r - FragColor.b), FogUp.w);\n") : TEXT("\tFragColor.a = mix(FragColor.a, max(FragColor.r, max(FragColor.g, FragColor.b)), FogUp.w);\n"));
 		// Whatever solid covers a hot surface hides its heat too.
 		else if( !Hot && !Blended )
 			Emit(TEXT("\tFragColor.a *= 1.0 - FogUp.w;\n"));
 	}
 
-	UBOOL Shader(UShader* Shader,FOpenGLModifierInfo Mod)
+	UBOOL Shader(UShader* Shader,FGLSLModifierInfo Mod)
 	{
 		UBOOL	Unlit		= Shader->SelfIllumination && !Shader->SelfIlluminationMask;
 		UMaterial*	Diffuse	= Unlit ? Shader->SelfIllumination : Shader->Diffuse;
@@ -696,7 +701,7 @@ public:
 			case OB_Normal:
 				if( Opacity )
 				{
-					SetBlend(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,FOG_Normal);
+					SetBlend(GB_SrcAlpha,GB_OneMinusSrcAlpha,FOG_Normal);
 					State.AlphaTest	= 1;
 					State.ZWrite	= 0;
 				}
@@ -705,11 +710,11 @@ public:
 				State.AlphaTest	= 1;
 				State.AlphaRef	= 127 / 255.f;
 				break;
-			case OB_Modulate:		SetBlend(GL_DST_COLOR,GL_SRC_COLOR,FOG_Grey); State.ZWrite = 0; break;
-			case OB_Translucent:	SetBlend(GL_ONE,GL_ONE,FOG_Black); State.ZWrite = 0; break;
-			case OB_Brighten:		SetBlend(GL_ONE,GL_ONE_MINUS_SRC_COLOR,FOG_Black); State.ZWrite = 0; break;
-			case OB_Darken:			SetBlend(GL_ZERO,GL_ONE_MINUS_SRC_COLOR,FOG_Black); State.ZWrite = 0; break;
-			case OB_Invisible:		SetBlend(GL_ZERO,GL_ONE,FOG_Normal); State.ZWrite = 0; break;
+			case OB_Modulate:		SetBlend(GB_DstColor,GB_SrcColor,FOG_Grey); State.ZWrite = 0; break;
+			case OB_Translucent:	SetBlend(GB_One,GB_One,FOG_Black); State.ZWrite = 0; break;
+			case OB_Brighten:		SetBlend(GB_One,GB_OneMinusSrcColor,FOG_Black); State.ZWrite = 0; break;
+			case OB_Darken:			SetBlend(GB_Zero,GB_OneMinusSrcColor,FOG_Black); State.ZWrite = 0; break;
+			case OB_Invisible:		SetBlend(GB_Zero,GB_One,FOG_Normal); State.ZWrite = 0; break;
 			}
 			State.TwoSided = Shader->TwoSided;
 		}
@@ -717,7 +722,7 @@ public:
 		INT C = Combined(Diffuse,Mod);
 		if( C == INDEX_NONE )
 			return 0;
-		if( !Unlit && ApplyLighting(C,S->UseStaticLighting || S->UseDynamicLighting,S->Lightmap != NULL) == INDEX_NONE )
+		if( !Unlit && ApplyLighting(C,S.UseStaticLighting || S.UseDynamicLighting,S.Lightmap != NULL) == INDEX_NONE )
 			return 0;
 
 		INT SI = INDEX_NONE, SIMask = INDEX_NONE;
@@ -794,7 +799,7 @@ public:
 
 		if( Opacity != Diffuse )
 		{
-			INT O = Combined(Opacity,OpacityUsesBase ? Mod : FOpenGLModifierInfo());
+			INT O = Combined(Opacity,OpacityUsesBase ? Mod : FGLSLModifierInfo());
 			if( O == INDEX_NONE )
 				return 0;
 			Emit(TEXT("\tr%i.a = r%i.a;\n"),C,O);
@@ -802,7 +807,7 @@ public:
 		if( ApplyColorModifier(C,Mod) == INDEX_NONE )
 			return 0;
 
-		UBOOL Premultiply = !Beam && (SelfIllumination || Spec != INDEX_NONE) && State.SrcBlend == GL_SRC_ALPHA && State.DstBlend == GL_ONE_MINUS_SRC_ALPHA;
+		UBOOL Premultiply = !Beam && (SelfIllumination || Spec != INDEX_NONE) && State.SrcBlend == GB_SrcAlpha && State.DstBlend == GB_OneMinusSrcAlpha;
 		K(Premultiply);
 		if( !Premultiply )
 		{
@@ -821,7 +826,7 @@ public:
 
 		// D3D9Drv draws self illumination and specular as extra blended passes over
 		// the alpha blended base. With premultiplied alpha one pass gives the same result.
-		SetBlend(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,FogMode);
+		SetBlend(GB_One,GB_OneMinusSrcAlpha,FogMode);
 		K(State.AlphaTest);
 		if( State.AlphaTest )
 			Emit(TEXT("\tif (r%i.a <= AlphaRef) discard;\n"),C);
@@ -848,7 +853,7 @@ public:
 		return 1;
 	}
 
-	UBOOL Simple(UMaterial* Material,FOpenGLModifierInfo Mod)
+	UBOOL Simple(UMaterial* Material,FGLSLModifierInfo Mod)
 	{
 		UMaterial*	DetailMaterial = NULL;
 		FLOAT		DetailScale = 8.f;
@@ -876,7 +881,7 @@ public:
 		}
 
 		INT C = Combined(Material,Mod);
-		if( C == INDEX_NONE || ApplyLighting(C,S->UseStaticLighting || S->UseDynamicLighting,S->Lightmap != NULL) == INDEX_NONE )
+		if( C == INDEX_NONE || ApplyLighting(C,S.UseStaticLighting || S.UseDynamicLighting,S.Lightmap != NULL) == INDEX_NONE )
 			return 0;
 		if( Mod.ModifyFramebufferBlending )
 			ApplyFinalBlend(Mod);
@@ -892,13 +897,13 @@ public:
 	{
 		switch( Particle->ParticleBlending )
 		{
-		case PTDS_Regular:								SetBlend(GL_ONE,GL_ZERO,FOG_Normal); break;
-		case PTDS_AlphaBlend:							SetBlend(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,FOG_Normal); break;
-		case PTDS_AlphaModulate_MightNotFogCorrectly:	SetBlend(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,FOG_Black); break;
-		case PTDS_Modulated:							SetBlend(GL_DST_COLOR,GL_SRC_COLOR,FOG_Grey); break;
-		case PTDS_Translucent:							SetBlend(GL_ONE,GL_ONE,FOG_Black); break;
-		case PTDS_Darken:								SetBlend(GL_ZERO,GL_ONE_MINUS_SRC_COLOR,FOG_Black); break;
-		case PTDS_Brighten:								SetBlend(GL_ONE,GL_ONE_MINUS_SRC_COLOR,FOG_Black); break;
+		case PTDS_Regular:								SetBlend(GB_One,GB_Zero,FOG_Normal); break;
+		case PTDS_AlphaBlend:							SetBlend(GB_SrcAlpha,GB_OneMinusSrcAlpha,FOG_Normal); break;
+		case PTDS_AlphaModulate_MightNotFogCorrectly:	SetBlend(GB_One,GB_OneMinusSrcAlpha,FOG_Black); break;
+		case PTDS_Modulated:							SetBlend(GB_DstColor,GB_SrcColor,FOG_Grey); break;
+		case PTDS_Translucent:							SetBlend(GB_One,GB_One,FOG_Black); break;
+		case PTDS_Darken:								SetBlend(GB_Zero,GB_OneMinusSrcColor,FOG_Black); break;
+		case PTDS_Brighten:								SetBlend(GB_One,GB_OneMinusSrcColor,FOG_Black); break;
 		}
 		State.ZWrite	= Particle->ZWrite;
 		State.ZTest		= Particle->ZTest;
@@ -912,9 +917,9 @@ public:
 			Emit(TEXT("\tvec4 r%i = vec4(1.0);\n"),C = NewTemp());
 		else if( Particle->BlendBetweenSubdivisions )
 		{
-			FOpenGLModifierInfo Second;
+			FGLSLModifierInfo Second;
 			Second.SetSource(TCS_Stream1,FMatrix::Identity);
-			INT T0 = Sample(Bitmap,FOpenGLModifierInfo());
+			INT T0 = Sample(Bitmap,FGLSLModifierInfo());
 			INT T1 = Sample(Bitmap,Second);
 			if( T0 == INDEX_NONE || T1 == INDEX_NONE )
 				return 0;
@@ -923,7 +928,7 @@ public:
 		}
 		else
 		{
-			INT T = Sample(Bitmap,FOpenGLModifierInfo());
+			INT T = Sample(Bitmap,FGLSLModifierInfo());
 			if( T == INDEX_NONE )
 				return 0;
 			// SetGlobalColor supplies the tint of mesh particles.
@@ -946,7 +951,7 @@ public:
 			FParticleProjectorInfo& Projector = Particle->Projectors[i];
 			if( !Projector.BitmapMaterial )
 				continue;
-			FOpenGLModifierInfo Mod;
+			FGLSLModifierInfo Mod;
 			Mod.SetSource(TCS_WorldCoords,Projector.Matrix,TCN_3DCoords,Projector.Projected);
 			INT P = Sample(Projector.BitmapMaterial,Mod);
 			if( P == INDEX_NONE )
@@ -964,14 +969,14 @@ public:
 
 	UBOOL Terrain(UTerrainMaterial* Terrain)
 	{
-		UBOOL Lit = S->UseStaticLighting || S->UseDynamicLighting;
+		UBOOL Lit = S.UseStaticLighting || S.UseDynamicLighting;
 		K(Terrain->RenderMethod);
 		K(Lit);
 
 		if( Terrain->RenderMethod == RM_AlphaMap )
 		{
 			FTerrainMaterialLayer& Layer = Terrain->Layers(0);
-			FOpenGLModifierInfo Mod;
+			FGLSLModifierInfo Mod;
 			Mod.SetSource(TCS_WorldCoords,Layer.TextureMatrix);
 
 			UBitmapMaterial* Bitmap = CheckMaterial<UBitmapMaterial,MT_BitmapMaterial>(Time,Layer.Texture,&Mod);
@@ -996,11 +1001,11 @@ public:
 
 			if( !Terrain->FirstPass )
 			{
-				SetBlend(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,FOG_Normal);
+				SetBlend(GB_SrcAlpha,GB_OneMinusSrcAlpha,FOG_Normal);
 				State.AlphaTest = 1;
 			}
 			INT C = Sample(Bitmap,Mod);
-			INT W = Layer.AlphaWeight ? Sample(Layer.AlphaWeight,FOpenGLModifierInfo()) : Constant(FPlane(1,1,1,1));
+			INT W = Layer.AlphaWeight ? Sample(Layer.AlphaWeight,FGLSLModifierInfo()) : Constant(FPlane(1,1,1,1));
 			if( C == INDEX_NONE || W == INDEX_NONE )
 				return 0;
 			if( Lit )
@@ -1020,7 +1025,7 @@ public:
 
 		if( !Terrain->FirstPass )
 		{
-			SetBlend(GL_ONE,GL_ONE,FOG_Black);
+			SetBlend(GB_One,GB_One,FOG_Black);
 			State.ZWrite = 0;
 		}
 		INT C = NewTemp();
@@ -1029,13 +1034,13 @@ public:
 		Emit(TEXT("\tvec3 r%i = Lighting().rgb * 2.0;\n"),L);
 
 		INT Combined = INDEX_NONE;
-		if( Terrain->RenderMethod == RM_CombinedWeightMap && (Combined = Sample(Terrain->Layers(0).AlphaWeight,FOpenGLModifierInfo())) == INDEX_NONE )
+		if( Terrain->RenderMethod == RM_CombinedWeightMap && (Combined = Sample(Terrain->Layers(0).AlphaWeight,FGLSLModifierInfo())) == INDEX_NONE )
 			return 0;
 		K(Terrain->Layers.Num());
 		for( INT i=0; i<Terrain->Layers.Num() && i<4; i++ )
 		{
 			FTerrainMaterialLayer& Layer = Terrain->Layers(i);
-			FOpenGLModifierInfo Mod;
+			FGLSLModifierInfo Mod;
 			Mod.SetSource(TCS_WorldCoords,Layer.TextureMatrix);
 			UBitmapMaterial* Bitmap = CheckMaterial<UBitmapMaterial,MT_BitmapMaterial>(Time,Layer.Texture,&Mod);
 			if( !Bitmap )
@@ -1054,7 +1059,7 @@ public:
 			}
 			else
 			{
-				INT W = Sample(Layer.AlphaWeight,FOpenGLModifierInfo());
+				INT W = Sample(Layer.AlphaWeight,FGLSLModifierInfo());
 				if( W == INDEX_NONE )
 					return 0;
 				Emit(TEXT("\tr%i.rgb += clamp(r%i.rgb * r%i, 0.0, 1.0) * r%i.rgb;\n"),C,T,L,W);
@@ -1079,7 +1084,7 @@ public:
 			Emit(TEXT("\tr%i.rgb = mix(vec3(0.498), r%i.rgb, r%i.%s);\n"),C,C,Factor,Channel);
 	}
 
-	UBOOL Projector(UProjectorMaterial* Projector,const FOpenGLModifierInfo& InMod)
+	UBOOL Projector(UProjectorMaterial* Projector,const FGLSLModifierInfo& InMod)
 	{
 		BYTE		Blending	= Projector->FrameBufferBlending;
 		UShader*	BaseShader	= Cast<UShader>(Projector->BaseMaterial);
@@ -1098,7 +1103,7 @@ public:
 		K(Projector->bStaticProjector);
 
 		// Static projectors carry projected coordinates in stream 0 and the base UVs in stream 1.
-		FOpenGLModifierInfo ProjectedMod, BaseMod = InMod;
+		FGLSLModifierInfo ProjectedMod, BaseMod = InMod;
 		UBitmapMaterial* ProjectedBitmap = CheckMaterial<UBitmapMaterial,MT_BitmapMaterial>(Time,Projector->Projected,&ProjectedMod);
 		if( Projector->bStaticProjector )
 		{
@@ -1145,7 +1150,7 @@ public:
 			K(Projector->bGradient);
 			if( Projector->bGradient && Projector->Gradient )
 			{
-				FOpenGLModifierInfo GradientMod;
+				FGLSLModifierInfo GradientMod;
 				GradientMod.SetSource(TCS_WorldCoords,Projector->GradientMatrix,TCN_3DCoords);
 				INT G = Sample(Projector->Gradient,GradientMod);
 				if( G == INDEX_NONE )
@@ -1176,16 +1181,16 @@ public:
 		State.TwoSided	= Projector->bTwoSided;
 		State.ZWrite	= 0;
 		if( Blending == PB_Add )
-			SetBlend(GL_ONE,GL_ONE,FOG_Black);
+			SetBlend(GB_One,GB_One,FOG_Black);
 		else if( Blending == PB_AlphaBlend )
-			SetBlend(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,FOG_Normal);
+			SetBlend(GB_SrcAlpha,GB_OneMinusSrcAlpha,FOG_Normal);
 		else
-			SetBlend(GL_DST_COLOR,GL_SRC_COLOR,FOG_Grey);
+			SetBlend(GB_DstColor,GB_SrcColor,FOG_Grey);
 		Output(C);
 		return 1;
 	}
 
-	UBOOL OpacityAttenuation(INT C,BYTE Blending,UMaterial* BaseOpacity,const FOpenGLModifierInfo& Mod)
+	UBOOL OpacityAttenuation(INT C,BYTE Blending,UMaterial* BaseOpacity,const FGLSLModifierInfo& Mod)
 	{
 		INT O = Combined(BaseOpacity,Mod);
 		if( O == INDEX_NONE )
@@ -1198,7 +1203,7 @@ public:
 	{
 		INT C = NewTemp();
 		Emit(TEXT("\tvec4 r%i = vec4(1.0);\n"),C);
-		if( ApplyLighting(C,1,S->Lightmap != NULL) == INDEX_NONE )
+		if( ApplyLighting(C,1,S.Lightmap != NULL) == INDEX_NONE )
 			return 0;
 		Output(C);
 		return 1;
@@ -1206,16 +1211,16 @@ public:
 
 	UBOOL Compile(UMaterial* Material)
 	{
-		FOpenGLModifierInfo	Mod;
+		FGLSLModifierInfo	Mod;
 		UShader*			Shader;
 		UTerrainMaterial*	Terrain;
 		UParticleMaterial*	Particle;
 		UProjectorMaterial*	Projector;
 
-		if( S->LightingOnly )
+		if( S.LightingOnly )
 			return LightingOnly();
 		Beam = IsLightBeam(Material);
-		Heat = RI->RenDev->HeatHaze ? HeatKind(RI->RenDev,Material) : HEAT_None;
+		Heat = S.HeatKinds ? HeatKind(*S.HeatKinds,Material) : HEAT_None;
 		UMaterial* Base = NULL;
 		if( (Shader = CheckMaterial<UShader,MT_Shader>(Time,Material,&Mod)) != NULL
 		||	(Base = CheckMaterial<UCombiner,MT_Combiner>(Time,Material,&Mod)) != NULL
@@ -1226,7 +1231,7 @@ public:
 				return 0;
 			// Leaves and other cutouts, not particles, projectors or terrain layers. Reflective films such as
 			// puddles lie on the floor, their own depth would be a step that ambient occlusion and contact shadows outline.
-			State.DepthPass = !State.Beam && !State.Reflectivity && State.AlphaTest && !State.ZWrite && State.ZTest && State.DstBlend == GL_ONE_MINUS_SRC_ALPHA;
+			State.DepthPass = !State.Beam && !State.Reflectivity && State.AlphaTest && !State.ZWrite && State.ZTest && State.DstBlend == GB_OneMinusSrcAlpha;
 			return 1;
 		}
 		if( (Terrain = CheckMaterial<UTerrainMaterial,MT_TerrainMaterial>(Time,Material,&Mod)) != NULL )
@@ -1253,56 +1258,289 @@ public:
 	}
 };
 
-static TArray<ANSICHAR> ToAnsi(const FString& Source)
+
+#define GLSL_SCENE_BLOCK \
+	"layout(std140) uniform Scene\n" \
+	"{\n" \
+	"	mat4 WorldToCamera;\n" \
+	"	mat4 CameraToScreen;\n" \
+	"	vec4 ClipAdjust;\n" \
+	"	vec4 Fog;\n" \
+	"	vec4 FogColor;\n" \
+	"	vec4 Ambient;\n" \
+	"	vec4 Options;\n" \
+	"	vec4 FogUp;\n" \
+	"	vec4 LightPosition[8];\n" \
+	"	vec4 LightDirection[8];\n" \
+	"	vec4 LightColor[8];\n" \
+	"	vec4 LightParams[8];\n" \
+	"};\n"
+
+const ANSICHAR* GLSLVertexShader =
+	GLSL_SCENE_BLOCK
+	"uniform mat4 LocalToWorld;\n"
+	"uniform mat3 NormalToWorld;\n"
+	"in vec4 aPosition;\n"
+	"in vec3 aNormal;\n"
+	"in vec4 aDiffuse;\n"
+	"in vec4 aSpecular;\n"
+	"in vec4 aTexCoord0, aTexCoord1, aTexCoord2, aTexCoord3, aTexCoord4, aTexCoord5, aTexCoord6, aTexCoord7;\n"
+	"out vec3 vWorldPos;\n"
+	"out vec3 vRestPos;\n"
+	"out vec3 vWorldNormal;\n"
+	"out vec3 vCameraPos;\n"
+	"out vec4 vDiffuse;\n"
+	"out vec4 vSpecular;\n"
+	"out vec4 vTexCoord0, vTexCoord2, vTexCoord3, vTexCoord4, vTexCoord5, vTexCoord6, vTexCoord7;\n"
+	// The lightmap coordinate, an edge pixel must not leave the surface's atlas rectangle.
+	"centroid out vec4 vTexCoord1;\n"
+	"#ifdef INSTANCED\n"
+	"in vec4 aInstance0, aInstance1, aInstance2, aInstance3;\n"
+	"uniform mat4 WorldToLightmap;\n"
+	"uniform vec4 InstanceRange;\n"
+	"uniform vec4 Wind;\n"
+	"out vec2 vFade;\n"
+	"vec3 Rotate(vec3 V)\n"
+	"{\n"
+	"	return V + 2.0 * cross(aInstance1.xyz, cross(aInstance1.xyz, V) + aInstance1.w * V);\n"
+	"}\n"
+	"#endif\n"
+	"void main()\n"
+	"{\n"
+	"#ifdef INSTANCED\n"
+	// X is how much of the instance is left toward its far end, Y how much has arrived at the near end
+	// of the range. The fragment shader dithers both, which keeps depth writes and needs no sorting.
+	"	vec3 Base = (LocalToWorld * vec4(aInstance0.xyz, 1.0)).xyz;\n"
+	"	float Distance = length((WorldToCamera * vec4(Base, 1.0)).xyz);\n"
+	"	float Gone = clamp((aInstance0.w - Distance) / max(aInstance0.w - aInstance2.w, 1.0), 0.0, 1.0);\n"
+	"	vFade.x = min(Gone, clamp((InstanceRange.y - Distance) / InstanceRange.z, 0.0, 1.0));\n"
+	"	vFade.y = InstanceRange.x > 0.0 ? clamp((Distance - InstanceRange.x) / InstanceRange.w + 1.0, 0.0, 1.0) : 1.0;\n"
+	"	vec3 Offset = Rotate(aPosition.xyz * aInstance2.xyz);\n"
+	"	vec3 Normal = Rotate(aNormal / aInstance2.xyz);\n"
+	"	vec3 Rest = Base + mat3(LocalToWorld) * Offset;\n"
+	"	float Strength = length(Wind.xy);\n"
+	"	if (Strength > 0.0)\n"
+	"	{\n"
+	"		vec3 Dir = vec3(Wind.xy / Strength, 0.0);\n"
+	"		vec3 Up = Rotate(vec3(0.0, 0.0, 1.0));\n"
+	"		float Along = dot(Base.xy, Dir.xy);\n"
+	"		float Across = dot(Base.xy, vec2(-Dir.y, Dir.x));\n"
+	"		float Plant = fract(52.9829189 * fract(dot(Base.xy, vec2(0.06711056, 0.00583715))));\n"
+	// Two gust fronts that travel downwind read at the root so a plant moves as one, the plant's own sway and
+	// its leaves' flutter. Every time factor is a multiple of 1/1024, the period the device wraps the time at.
+	// As triangle waves with their corners smoothed, cheaper than sines and they repeat exactly every whole phase.
+	"		vec4 W = abs(fract(vec4(\n"
+	"			Along / 3000.0 + Across / 9000.0 - Wind.z * 0.125,\n"
+	"			Along / 1100.0 - Across / 2600.0 - Wind.z * 0.3125,\n"
+	"			Plant + Wind.z * 0.75,\n"
+	"			Plant + dot(aPosition.xyz, vec3(0.013, 0.017, 0.011)) + Wind.z * 2.5)) * 2.0 - 1.0);\n"
+	"		W = W * W * (3.0 - 2.0 * W);\n"
+	"		float Gust = W.x * (0.4 + 0.6 * W.y);\n"
+	"		float Tall = aPosition.z * aInstance2.z;\n"
+	// The angle grows with height, which curves the plant. Leaning each vertex from the point of the stem below
+	// it instead of turning the whole plant about its root keeps the blades of a wide clump at their length.
+	"		float Angle = Strength * aPosition.z * abs(Wind.w) * (0.25 + Gust + 0.2 * (W.z - 0.5));\n"
+	"		Offset += (Dir * sin(Angle) + Up * (cos(Angle) - 1.0)) * Tall;\n"
+	"		Normal += (Dir * dot(Normal, Up) - Up * dot(Normal, Dir)) * (2.0 * Angle);\n"
+	// The colour is how open to the sky a vertex is, so the outer leaves flutter and the inside holds still.
+	// One direction for every vertex, along the normal the two sides of a twig would move apart and it would swell.
+	"		Offset += vec3(-Dir.y, Dir.x, 0.35) * (step(0.0, Wind.w) * (W.w - 0.5) * Strength * 0.1 * Tall * (0.3 + Gust) * smoothstep(0.55, 0.9, aDiffuse.r));\n"
+	"	}\n"
+	"	vec4 WorldPos = vec4(Base + mat3(LocalToWorld) * Offset, 1.0);\n"
+	"	vec4 Diffuse = aInstance3 * aDiffuse;\n"
+	"#else\n"
+	"	vec4 WorldPos = LocalToWorld * vec4(aPosition.xyz, 1.0);\n"
+	"	vec3 Normal = aNormal;\n"
+	"	vec4 Diffuse = aDiffuse;\n"
+	"#endif\n"
+	"	vec4 CameraPos = WorldToCamera * WorldPos;\n"
+	"	vec4 P = CameraToScreen * CameraPos;\n"
+	// D3D depth runs from 0 to 1, D3D pixel centres sit on integer coordinates and
+	// render targets are flipped so they are stored top down like in D3D.
+	"	P.y *= ClipAdjust.x;\n"
+	"	P.xy += ClipAdjust.zw * P.w;\n"
+	"	P.z = 2.0 * P.z - P.w;\n"
+	"#ifdef INSTANCED\n"
+	// Instances outside the range fold into one point and cost no pixels.
+	"	if (min(vFade.x, vFade.y) <= 0.0)\n"
+	"		P = vec4(2.0, 2.0, 2.0, 1.0);\n"
+	"#endif\n"
+	"	gl_Position = P;\n"
+	"	gl_PointSize = 1.0;\n"
+	"	vWorldPos = WorldPos.xyz;\n"
+	// Where the vertex is without wind, for what has to stay on a surface that sways.
+	"#ifdef INSTANCED\n"
+	"	vRestPos = Rest;\n"
+	"#else\n"
+	"	vRestPos = WorldPos.xyz;\n"
+	"#endif\n"
+	"	vWorldNormal = NormalToWorld * Normal;\n"
+	"	vCameraPos = CameraPos.xyz;\n"
+	"	vDiffuse = Diffuse.bgra;\n"
+	"	vSpecular = aSpecular.bgra;\n"
+	"	vTexCoord0 = aTexCoord0; vTexCoord1 = aTexCoord1; vTexCoord2 = aTexCoord2; vTexCoord3 = aTexCoord3;\n"
+	"#ifdef INSTANCED\n"
+	// Read where the plant stands at rest, or the light baked on the ground would crawl over the swaying leaves.
+	"	vTexCoord1 = WorldToLightmap * vec4(Rest, 1.0);\n"
+	"#endif\n"
+	"	vTexCoord4 = aTexCoord4; vTexCoord5 = aTexCoord5; vTexCoord6 = aTexCoord6; vTexCoord7 = aTexCoord7;\n"
+	"}\n";
+
+const ANSICHAR* GLSLFragmentPrologue =
+	"#version 300 es\n"
+	// For the foliage fade's sample mask, WebGL 2 lacks it.
+	"#ifdef GL_OES_sample_variables\n"
+	"#extension GL_OES_sample_variables : enable\n"
+	"#endif\n"
+	"precision highp float;\n"
+	GLSL_SCENE_BLOCK
+	"in vec3 vWorldPos;\n"
+	"in vec3 vRestPos;\n"
+	"in vec3 vWorldNormal;\n"
+	"in vec3 vCameraPos;\n"
+	"in vec4 vDiffuse;\n"
+	"in vec4 vSpecular;\n"
+	"in vec4 vTexCoord0, vTexCoord2, vTexCoord3, vTexCoord4, vTexCoord5, vTexCoord6, vTexCoord7;\n"
+	"centroid in vec4 vTexCoord1;\n"
+	"uniform float AlphaRef;\n"
+	"layout(location = 0) out vec4 FragColor;\n"
+	// What the env map added and how reflective the surface is, the screen space reflections replace it.
+	"layout(location = 1) out vec4 Reflection;\n"
+	// The surface colour before lighting, which the global illumination tints the bounced light with.
+	"layout(location = 2) out vec4 Albedo;\n"
+	// FDynamicLight::SampleIntensity per pixel. Light types: 0 sunlight, 1 cylinder,
+	// 2 non incidence, 3 quadratic non incidence, 4 point, 5 spot.
+	"float SampleIntensity(int i, vec3 P, vec3 N)\n"
+	"{\n"
+	"	float Type = LightParams[i].x;\n"
+	"	if (Type < 0.5)\n"
+	"	{\n"
+	"		float D = dot(LightDirection[i].xyz, N);\n"
+	"		return D < 0.0 ? -2.0 * D : 0.0;\n"
+	"	}\n"
+	"	vec3 V = LightPosition[i].xyz - P;\n"
+	"	float R = LightPosition[i].w;\n"
+	"	float D2 = dot(V, V);\n"
+	"	float D = sqrt(D2);\n"
+	"	if (Type < 1.5)\n"
+	"		return D < R ? max(0.0, 1.0 - dot(V.xy, V.xy) / (R * R)) * 2.0 : 0.0;\n"
+	"	float VN = dot(V, N);\n"
+	// Per vertex these lights blend out between vertices. Per pixel they would end in a hard line
+	// where the surface turns away and at the radius, so both ends fade.
+	"	float Soft = smoothstep(0.0, 0.1, VN / max(D, 0.0001)) * (1.0 - smoothstep(0.8, 1.0, D / R));\n"
+	"	if (Type < 2.5)\n"
+	"		return sqrt(max(1.02 - D / R, 0.0)) * 2.0 * Soft;\n"
+	"	if (Type < 3.5)\n"
+	"		return max(1.02 - D2 / (R * R), 0.0) * 2.0 * Soft;\n"
+	"	if (VN <= 0.0 || D > R)\n"
+	"		return 0.0;\n"
+	"	float A = D / R;\n"
+	"	float Attenuation = (2.0 * A * A * A - 3.0 * A * A + 1.0) * VN / max(D, 0.0001) * 2.0;\n"
+	"	if (Type < 4.5)\n"
+	"		return Attenuation;\n"
+	"	float Sine = LightParams[i].y;\n"
+	"	float RSine = 1.0 / max(1.0 - Sine, 0.0001);\n"
+	"	float VDotV = -dot(V, LightDirection[i].xyz);\n"
+	"	if (VDotV > 0.0 && VDotV * VDotV > Sine * Sine * D2)\n"
+	"	{\n"
+	"		float S = VDotV * RSine / D - Sine * RSine;\n"
+	"		return S * S * Attenuation;\n"
+	"	}\n"
+	"	return 0.0;\n"
+	"}\n"
+	// What D3D's lit diffuse colour would be: static vertex lighting as emissive plus
+	// dynamic lights scaled by the specular stream, or the vertex colour when unlit.
+	"vec4 Lighting()\n"
+	"{\n"
+	"	if (Options.x < 0.5)\n"
+	"		return vDiffuse;\n"
+	"	vec4 Material = Options.y > 0.5 ? vSpecular : vec4(1.0);\n"
+	"	vec3 N = vWorldNormal;\n"
+	"	float Length = dot(N, N);\n"
+	"	N = Length > 0.0 ? N * inversesqrt(Length) : N;\n"
+	"	vec3 Light = Ambient.rgb;\n"
+	"	int Count = int(Ambient.w);\n"
+	"	for (int i = 0; i < 8; i++)\n"
+	"	{\n"
+	"		if (i >= Count)\n"
+	"			break;\n"
+	"		Light += LightColor[i].rgb * SampleIntensity(i, vWorldPos, N);\n"
+	"	}\n"
+	"	vec3 Emissive = Options.y > 0.5 ? vDiffuse.rgb : vec3(0.0);\n"
+	"	return clamp(vec4(Emissive + Light * Material.rgb, Material.a), 0.0, 1.0);\n"
+	"}\n"
+	"vec3 CameraReflection()\n"
+	"{\n"
+	"	vec3 N = normalize(mat3(WorldToCamera) * vWorldNormal);\n"
+	"	vec3 E = -normalize(vCameraPos);\n"
+	"	return 2.0 * dot(E, N) * N - E;\n"
+	"}\n"
+	// The cubemap holds the surroundings as seen from its capture point Probe[0], so the reflected ray
+	// is cut at the box Probe[1] to Probe[2] around that point and the cube looked up toward the hit.
+	"uniform vec3 Probe[3];\n"
+	"vec3 ProbeReflection()\n"
+	"{\n"
+	"	vec3 R = CameraReflection() * mat3(WorldToCamera);\n"
+	"	vec3 P = vWorldPos;\n"
+	// The faces keep their distance from pixels near or past them, a pixel on a face would see only that
+	// spot of it and the projection would smear there.
+	"	vec3 Side = step(0.0, R);\n"
+	"	vec3 Face = mix(min(Probe[1], P - 256.0), max(Probe[2], P + 256.0), Side);\n"
+	"	vec3 T = (Face - P) / ((Side * 2.0 - 1.0) * max(abs(R), vec3(1e-5)));\n"
+	"	return mat3(WorldToCamera) * (P + R * min(min(T.x, T.y), T.z) - Probe[0]);\n"
+	"}\n"
+	GLSL_FOG_AMOUNT
+	"vec3 ApplyFog(vec3 Color, vec3 Target)\n"
+	"{\n"
+	"	return mix(Color, Target, FogAt(vCameraPos, FogUp.xyz, Fog));\n"
+	"}\n";
+
+void FGLSLMaterialState::Reset()
 {
-	TArray<ANSICHAR> Result;
-	Result.Add(Source.Len() + 1);
-	for( INT i=0; i<Source.Len(); i++ )
-		Result(i) = (ANSICHAR)(*Source)[i];
-	Result(Source.Len()) = 0;
-	return Result;
+	NumTextures			= 0;
+	NumMatrices			= 0;
+	NumConstants		= 0;
+	GlobalColorConstant	= INDEX_NONE;
+	SrcBlend			= GB_One;
+	DstBlend			= GB_Zero;
+	AlphaTest			= 0;
+	AlphaRef			= 0.f;
+	ZWrite				= 1;
+	ZTest				= 1;
+	TwoSided			= 0;
+	Beam				= 0;
+	Heat				= 0;
+	DepthPass			= 0;
+	Reflectivity		= 0;
 }
 
-UBOOL FOpenGLRenderInterface::CompileMaterial(UMaterial* Material,FString* ErrorString,UMaterial** ErrorMaterial)
+INT GLSLCompileMaterial(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Input,UMaterial* Material,FGLSLMaterialState& State,TArray<BYTE>& Key,FString* ErrorString,UMaterial** ErrorMaterial)
 {
-	guard(FOpenGLRenderInterface::CompileMaterial);
-
-	FOpenGLMaterialState& State = CurrentState->Material;
-	// Kept across calls, this runs for every draw.
-	static TArray<BYTE> Key;
 	State.Reset();
-	FOpenGLCompiler Compiler(this,State,Key,NULL,ErrorString,ErrorMaterial);
+	FGLSLMaterialCompiler Compiler(Host,Input,State,Key,NULL,ErrorString,ErrorMaterial);
 	if( !Compiler.Compile(Material) )
 		return 0;
 	Compiler.K(State.NumTextures);
 	Compiler.K(State.NumMatrices);
 	Compiler.K(State.NumConstants);
-	Compiler.K(CurrentState->Instanced);
+	Compiler.K(Input.Instanced);
+	return Compiler.KeyNum;
+}
 
-	INT KeyNum = Compiler.KeyNum;
-	DWORD Hash = appMemCrc(&Key(0),KeyNum);
-	FOpenGLProgram** Same = RenDev->Programs.Find(Hash);
-	for( FOpenGLProgram* Candidate = Same ? *Same : NULL; Candidate; Candidate = Candidate->NextSameHash )
-	{
-		if( Candidate->Key.Num() == KeyNum && appMemcmp(&Candidate->Key(0),&Key(0),KeyNum) == 0 )
-		{
-			State.Program = Candidate;
-			return 1;
-		}
-	}
-
+FString GLSLFragmentSource(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Input,UMaterial* Material,FGLSLMaterialState& State)
+{
 	// A new structure, walk again and write the code this time.
 	FString Body;
 	TArray<BYTE> Unused;
 	State.Reset();
-	FOpenGLCompiler Writer(this,State,Unused,&Body,ErrorString,ErrorMaterial);
+	FGLSLMaterialCompiler Writer(Host,Input,State,Unused,&Body,NULL,NULL);
 	Writer.Compile(Material);
 
 	// Two detail levels that hand over keep exactly one of them per sample. Each multisample gets its own
 	// threshold, which the resolve averages into a smooth fade. With a single sample the noise is new
 	// every frame instead, so the eye does the averaging. A hash, as gradient noise shifted per frame keeps a visible pattern.
-	const TCHAR* Fade = CurrentState->Instanced ? TEXT("in vec2 vFade;\n") : TEXT("");
-	const TCHAR* Dissolve = CurrentState->Instanced
+	const TCHAR* Fade = Input.Instanced ? TEXT("in vec2 vFade;\n") : TEXT("");
+	const TCHAR* Dissolve = Input.Instanced
 		? TEXT("\tfloat Samples = 1.0;\n")
 		  TEXT("#ifdef GL_OES_sample_variables\n")
 		  TEXT("\tSamples = float(gl_NumSamples);\n")
@@ -1323,24 +1561,6 @@ UBOOL FOpenGLRenderInterface::CompileMaterial(UMaterial* Material,FString* Error
 		  TEXT("\tgl_SampleMask[0] = Mask;\n")
 		  TEXT("#endif\n")
 		: TEXT("");
-	FString Fragment = FString(OpenGLFragmentPrologue) + Fade + Writer.Declarations() + TEXT("void main()\n{\n") + Dissolve + Body + TEXT("}\n");
-	FOpenGLProgram* Program = new FOpenGLProgram;
-	Program->Key.Add(KeyNum);
-	appMemcpy(&Program->Key(0),&Key(0),KeyNum);
-	// No real value has this pattern, so the first draw sends everything.
-	appMemset(&Program->SentLocalToWorld,0xff,sizeof(Program->SentLocalToWorld));
-	appMemset(Program->SentMatrices,0xff,sizeof(Program->SentMatrices));
-	appMemset(Program->SentConstants,0xff,sizeof(Program->SentConstants));
-	appMemset(&Program->SentAlphaRef,0xff,sizeof(Program->SentAlphaRef));
-	Program->Layouts = Program->SavedLayouts = 0;
-	TArray<ANSICHAR> Source = ToAnsi(Fragment);
-	if( !RenDev->LoadProgram(Program,CurrentState->Instanced,&Source(0)) )
-		Program->Program = RenDev->StartProgram(CurrentState->Instanced ? RenDev->InstancedVertexShaderObject : RenDev->VertexShaderObject,&Source(0),Program->FragmentShader);
-	Program->Pending = 1;
-	Program->NextSameHash = Same ? *Same : NULL;
-	RenDev->Programs.Set(Hash,Program);
-	State.Program = Program;
-	return 1;
-
-	unguard;
+	FString Fragment = FString(GLSLFragmentPrologue) + Fade + Writer.Declarations() + TEXT("void main()\n{\n") + Dissolve + Body + TEXT("}\n");
+	return Fragment;
 }

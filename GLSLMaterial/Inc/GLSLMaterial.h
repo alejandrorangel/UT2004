@@ -1,0 +1,129 @@
+// The material compiler the GLSL render devices share. It turns a material into one GLSL ES 3.0
+// fragment program and the state to draw it with, see GLSLMaterial.cpp. OpenGLDrv compiles the GLSL
+// as it is, MetalDrv translates it to MSL. Each device caches the programs and binds the state itself.
+
+#ifndef HEADER_GLSLMATERIAL
+#define HEADER_GLSLMATERIAL
+
+#include "Engine.h"
+
+enum
+{
+	GLSL_MAX_TEXTURES	= 16,
+	GLSL_MAX_MATRICES	= 8,
+	GLSL_MAX_CONSTANTS	= 8,
+};
+
+// The share of the distance fog at X from its start to its end. It builds up exponentially like real
+// fog and ramps in after the start so there is no visible edge, yet still covers everything at the
+// end, where the level is culled. FogAt is the share at camera space P, for the scene block's Fog.
+// Volumetric fog is thinner upward and thicker downward.
+#define GLSL_FOG_AMOUNT \
+	"float FogAmount(float X, float Density)\n" \
+	"{\n" \
+	"	float Depth = X < 0.3 ? 5.0 * X * X : 3.0 * X - 0.45;\n" \
+	"	return (1.0 - exp(-Density * Depth)) / (1.0 - exp(-Density * 2.55));\n" \
+	"}\n" \
+	"float FogAt(vec3 P, vec3 Up, vec4 Fog)\n" \
+	"{\n" \
+	"	if (Fog.z < 0.5)\n" \
+	"		return 0.0;\n" \
+	"	float Dist = length(P);\n" \
+	"	float X = clamp((Dist - Fog.x) / (Fog.y - Fog.x), 0.0, 1.0);\n" \
+	"	return Fog.w > 0.5 ? FogAmount(X, exp2(-1.5 * dot(P, Up) / max(Dist, 1.0))) : X;\n" \
+	"}\n"
+
+// The framebuffer blend factors a material asks for, as in D3D.
+enum EGLSLBlend
+{
+	GB_Zero,
+	GB_One,
+	GB_SrcColor,
+	GB_OneMinusSrcColor,
+	GB_SrcAlpha,
+	GB_OneMinusSrcAlpha,
+	GB_DstColor,
+};
+
+enum EGLSLSamplerFlags
+{
+	GSF_ClampU		= 1,
+	GSF_ClampV		= 2,
+	GSF_Mipmapped	= 4,
+	GSF_Nearest		= 8,	// Depth textures are incomplete with linear filtering.
+	GSF_Isotropic	= 16,	// Anisotropic taps reach the filler around an atlas rectangle.
+};
+
+enum EGLSLHeat { HEAT_None, HEAT_Hot, HEAT_Lava };
+
+// A texture as the device cached it. Whether it is a cubemap is the device's call, it may turn a
+// cubemap it cannot use into a plain texture.
+class FGLSLTexture
+{
+public:
+	virtual UBOOL IsCubemap() const = 0;
+protected:
+	~FGLSLTexture() {}
+};
+
+// What a material draws with besides its program.
+struct FGLSLMaterialState
+{
+	INT				NumTextures,
+					NumMatrices,
+					NumConstants;
+	FGLSLTexture*	Textures[GLSL_MAX_TEXTURES];
+	BYTE			SamplerFlags[GLSL_MAX_TEXTURES];
+	FMatrix			Matrices[GLSL_MAX_MATRICES];
+	FPlane			Constants[GLSL_MAX_CONSTANTS];
+	INT				GlobalColorConstant;	// The constant SetGlobalColor replaces, or INDEX_NONE.
+	BYTE			SrcBlend,				// EGLSLBlend.
+					DstBlend;
+	UBOOL			AlphaTest;
+	FLOAT			AlphaRef;
+	UBOOL			ZWrite,
+					ZTest,
+					TwoSided,
+					Beam,			// A fake light shaft, drawn after the rest of the level.
+					Heat,			// Writes how hot it looks into the world's alpha, for the heat haze.
+					DepthPass,		// Blended without depth, drawn again into depth where mostly opaque, so the post process fog sees it.
+					Reflectivity;	// Blends its reflectivity into the reflection's alpha.
+
+	void Reset();
+};
+
+// The device's render state the program depends on.
+struct FGLSLMaterialInput
+{
+	UViewport*			Viewport;
+	FMatrix				WorldToCamera;
+	FGLSLTexture*		Lightmap;
+	UBOOL				UseStaticLighting,
+						UseDynamicLighting,
+						LightingOnly,
+						Instanced;		// The program pairs with the INSTANCED variant of GLSLVertexShader.
+	TMap<FName,BYTE>*	HeatKinds;		// EGLSLHeat by material name, kept by the device. NULL without heat haze.
+};
+
+class FGLSLMaterialHost
+{
+public:
+	virtual FGLSLTexture* CacheTexture(FBaseTexture* Texture) = 0;
+};
+
+// Walks Material into State and the program key, which holds the address of every code fragment the
+// walk chose and so tells programs apart without formatting the GLSL. Key keeps its allocation between
+// calls. Returns the length of the key, 0 when the material cannot be compiled.
+INT GLSLCompileMaterial(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Input,UMaterial* Material,FGLSLMaterialState& State,TArray<BYTE>& Key,FString* ErrorString,UMaterial** ErrorMaterial);
+
+// The fragment shader of a material whose key was new. Walks it again into State.
+FString GLSLFragmentSource(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Input,UMaterial* Material,FGLSLMaterialState& State);
+
+// The vertex shader every material program pairs with, behind a header with the version line and
+// INSTANCED for the variant DrawInstanced uses. Its attributes are, in order, aPosition, aNormal,
+// aDiffuse, aSpecular, aTexCoord0 to 7 and for instances aInstance0 to 3.
+extern const ANSICHAR* GLSLVertexShader;
+// What the fragment programs start with.
+extern const ANSICHAR* GLSLFragmentPrologue;
+
+#endif

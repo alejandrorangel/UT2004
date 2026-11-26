@@ -113,7 +113,7 @@ UBOOL UOpenGLRenderDevice::Init()
 {
 	guard(UOpenGLRenderDevice::Init);
 
-	// The shaders give the engine D3D conventions, see OpenGLVertexShader.
+	// The shaders give the engine D3D conventions, see GLSLVertexShader.
 	GIsOpenGL = 0;
 
 	SupportsCubemaps				= 1;
@@ -205,7 +205,7 @@ UBOOL UOpenGLRenderDevice::LoadProgram(FOpenGLProgram* Program,UBOOL Instanced,c
 {
 	if( !ProgramBinaries )
 		return 0;
-	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,OpenGLVertexShader),Instanced ? "I" : "P"),FragmentSource);
+	QWORD Hash = HashText(HashText(HashText(0xCBF29CE484222325ull,GLSLVertexShader),Instanced ? "I" : "P"),FragmentSource);
 	Program->BinaryFile = FString(ProgramBinaryPath) * FString::Printf(TEXT("%08X%08X.bin"),(DWORD)(Hash >> 32),(DWORD)Hash);
 
 	TArray<BYTE> Data;
@@ -370,8 +370,8 @@ UBOOL UOpenGLRenderDevice::InitContext()
 	if( ProgramBinaries )
 		GFileManager->MakeDirectory(ProgramBinaryPath,1);
 
-	VertexShaderObject = CompileShader(GL_VERTEX_SHADER,OpenGLVertexShader,"#version 300 es\n");
-	InstancedVertexShaderObject = CompileShader(GL_VERTEX_SHADER,OpenGLVertexShader,"#version 300 es\n#define INSTANCED\n");
+	VertexShaderObject = CompileShader(GL_VERTEX_SHADER,GLSLVertexShader,"#version 300 es\n");
+	InstancedVertexShaderObject = CompileShader(GL_VERTEX_SHADER,GLSLVertexShader,"#version 300 es\n#define INSTANCED\n");
 	GLuint FullscreenVertex = CompileShader(GL_VERTEX_SHADER,FullscreenVertexShader);
 	UBOOL PostReady = InitPostProcess(FullscreenVertex);
 	glDeleteShader(FullscreenVertex);
