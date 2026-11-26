@@ -12,8 +12,6 @@
 
 class UOpenGLRenderDevice;
 
-// The first person weapon is drawn into the front of the depth range.
-#define VIEW_MODEL_DEPTH 0.015625
 
 enum
 {
@@ -25,11 +23,6 @@ enum
 	OGL_MAX_QUADS		= 5461,
 };
 
-// Defines, so the volumetric fog shader can be built from them.
-#define FOG_LIGHTS		32
-#define FOG_TILE		32	// Octahedral distance map of a light, in texels.
-#define FOG_ATLAS_TILES	16	// Tiles across the atlas.
-#define FOG_SUN_SIZE	64
 
 enum EOpenGLAttribute
 {
@@ -352,7 +345,6 @@ private:
 };
 
 enum EOpenGLExtraTarget { EXTRA_Reflection, EXTRA_Albedo };
-#define HEAT_BLASTS 4
 
 // A colour texture with optional depth and stencil and extra colour textures, the world's reflection and albedo.
 // With multisampling the drawing goes to separate buffers that Resolve copies into the textures.
@@ -561,7 +553,6 @@ private:
 	void ReleaseObjects();
 };
 
-extern const ANSICHAR* FullscreenVertexShader;
 
 #define AUTO_INITIALIZE_REGISTRANTS_OPENGLDRV UOpenGLRenderDevice::StaticClass();
 

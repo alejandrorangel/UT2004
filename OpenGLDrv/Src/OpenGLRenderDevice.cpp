@@ -372,7 +372,7 @@ UBOOL UOpenGLRenderDevice::InitContext()
 
 	VertexShaderObject = CompileShader(GL_VERTEX_SHADER,GLSLVertexShader,"#version 300 es\n");
 	InstancedVertexShaderObject = CompileShader(GL_VERTEX_SHADER,GLSLVertexShader,"#version 300 es\n#define INSTANCED\n");
-	GLuint FullscreenVertex = CompileShader(GL_VERTEX_SHADER,FullscreenVertexShader);
+	GLuint FullscreenVertex = CompileShader(GL_VERTEX_SHADER,GLSLFullscreenVertexShader);
 	UBOOL PostReady = InitPostProcess(FullscreenVertex);
 	glDeleteShader(FullscreenVertex);
 	if( !VertexShaderObject || !InstancedVertexShaderObject || !PostReady )

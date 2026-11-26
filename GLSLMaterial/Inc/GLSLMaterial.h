@@ -15,6 +15,16 @@ enum
 	GLSL_MAX_LIGHTS		= 8,
 };
 
+// The first person weapon is drawn into the front of the depth range.
+#define VIEW_MODEL_DEPTH 0.015625
+
+// Defines, so the volumetric fog shader can be built from them.
+#define FOG_LIGHTS		32
+#define FOG_TILE		32	// Octahedral distance map of a light, in texels.
+#define FOG_ATLAS_TILES	16	// Tiles across the atlas.
+#define FOG_SUN_SIZE	64
+#define HEAT_BLASTS 4
+
 // The share of the distance fog at X from its start to its end. It builds up exponentially like real
 // fog and ramps in after the start so there is no visible edge, yet still covers everything at the
 // end, where the level is culled. FogAt is the share at camera space P, for the scene block's Fog.
@@ -155,5 +165,19 @@ FString GLSLFragmentSource(FGLSLMaterialHost& Host,const FGLSLMaterialInput& Inp
 extern const ANSICHAR* GLSLVertexShader;
 // What the fragment programs start with.
 extern const ANSICHAR* GLSLFragmentPrologue;
+
+// The post processing, see GLSLPostProcess.cpp. The samplers are named for what a device binds to them:
+// Frame, Occlusion, Depth, Reflection, Scattering, Indirect and Albedo, the history of an accumulation
+// as History, and for the volumetric fog the shadow Atlas and the SunMap.
+extern const ANSICHAR* GLSLFullscreenVertexShader;
+extern const ANSICHAR* GLSLCopyFragmentShader;
+extern const ANSICHAR* GLSLOverlayFragmentShader;
+extern const ANSICHAR* GLSLOcclusionFragmentShader;
+extern const ANSICHAR* GLSLIndirectFragmentShader;
+extern const ANSICHAR* GLSLCompositeFragmentShader;
+extern const ANSICHAR* GLSLDepthOfFieldFragmentShader;
+extern const ANSICHAR* GLSLVolumetricFragmentShader;
+extern const ANSICHAR* GLSLResolveFragmentShader;
+extern const ANSICHAR* GLSLOcclusionResolveFragmentShader;
 
 #endif
