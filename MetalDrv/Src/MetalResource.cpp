@@ -179,7 +179,7 @@ void FMetalTextureResource::Cache(FBaseTexture* Source)
 }
 
 FMetalVertexStream::FMetalVertexStream(UMetalRenderDevice* InRenDev,QWORD InCacheId)
-:	FMetalResource(InRenDev,InCacheId), Buffer(NULL), Size(-1)
+:	FMetalResource(InRenDev,InCacheId), Buffer(NULL), Size(-1), TransientBuffer(NULL), TransientOffset(0), TransientFrame(0), ChangedFrame(0), Transient(0)
 {}
 
 FMetalVertexStream::~FMetalVertexStream()

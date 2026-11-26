@@ -22,17 +22,34 @@ FGLSLView::FProbe FGLSLView::FindProbe(UViewport* Viewport,const FMatrix& LocalT
 	if( !Level || ViewModel || LocalToWorld == FMatrix::Identity )
 		return Probe;
 	// By map name, a new level can reuse the old one's address.
-	if( Level->GetOuter()->GetFName() != ProbeMap || Probes.Num() >= 256 )
+	if( Level->GetOuter()->GetFName() != ProbeMap || Probes.Num() >= 16384 )
 	{
 		Probes.Empty();
+		CoarseProbes.Empty();
 		ProbeMap = Level->GetOuter()->GetFName();
 	}
 	FVector	C = LocalToWorld.TransformFVector(FVector(0,0,0));
-	QWORD	Key = 0;
+	QWORD	Key = 0, CoarseKey = 0;
 	for( INT Axis=0; Axis<3; Axis++ )
+	{
 		Key = (Key << 21) | (appRound(C.Component(Axis) / 16.f) & 0x1fffff);
+		CoarseKey = (CoarseKey << 21) | (appRound(C.Component(Axis) / 128.f) & 0x1fffff);
+	}
 	if( FProbe* Found = Probes.Find(Key) )
 		return *Found;
+	// Thirty traces for every cell a pawn runs into took a sixth of a 16 bot match's frame. What moves
+	// borrows the box of the larger cell around it, when nothing stands between it and that box's
+	// capture point, as a wall would put it in another room.
+	if( FProbe* Coarse = CoarseProbes.Find(CoarseKey) )
+	{
+		FCheckResult Hit(1.f);
+		if( Level->SingleLineCheck(Hit,NULL,Coarse->Origin,C,TRACE_ShadowCast | TRACE_Level | TRACE_LevelGeometry) )
+		{
+			FProbe Shared = *Coarse;
+			Probes.Set(Key,Shared);
+			return Shared;
+		}
+	}
 
 	Probe.Origin = C;
 	for( INT Axis=0; Axis<3; Axis++ )
@@ -65,6 +82,8 @@ FGLSLView::FProbe FGLSLView::FindProbe(UViewport* Viewport,const FMatrix& LocalT
 		if( Probe.Max.Component(Axis) - Probe.Min.Component(Axis) < WORLD_MAX * 0.5f )
 			Probe.Origin.Component(Axis) = (Probe.Min.Component(Axis) + Probe.Max.Component(Axis)) * 0.5f;
 	Probes.Set(Key,Probe);
+	if( !CoarseProbes.Find(CoarseKey) )
+		CoarseProbes.Set(CoarseKey,Probe);
 	return Probe;
 }
 

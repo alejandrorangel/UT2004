@@ -36,7 +36,7 @@ void FMetalRenderInterface::Locked(UViewport* InViewport)
 	CurrentState->ViewportY			= 0;
 	CurrentState->ViewportWidth		= Viewport->SizeX;
 	CurrentState->ViewportHeight	= Viewport->SizeY;
-	InWorld = ViewModel = WorldDrawn = 0;
+	InWorld = ViewModel = WorldDrawn = ProbeValid = 0;
 	PushState();
 }
 
@@ -189,7 +189,7 @@ void FMetalRenderInterface::Clear(UBOOL UseColor,FColor Color,UBOOL UseDepth,FLO
 void FMetalRenderInterface::BeginWorld()
 {
 	InWorld = 1;
-	ViewModel = WorldDrawn = OverlayUsed = 0;
+	ViewModel = WorldDrawn = OverlayUsed = ProbeValid = 0;
 	ViewFog = FPlane(0,0,0,0);
 	View.WorldLights.Empty();
 	// The engine's clears before the world began reached the drawable.
@@ -338,13 +338,30 @@ static INT CacheStream(UMetalRenderDevice* RenDev,FVertexStream* Source,FMetalSt
 	FMetalVertexStream* Stream = (FMetalVertexStream*)RenDev->GetCachedResource(Source->GetCacheId());
 	if( !Stream )
 		Stream = new FMetalVertexStream(RenDev,Source->GetCacheId());
-	if( Stream->CachedRevision != Source->GetRevision() || !Stream->Buffer )
+	// Frames count from one, so a new stream never looks changed the frame before.
+	DWORD	Frame	= RenDev->FrameCount + 1;
+	UBOOL	Changed	= Stream->CachedRevision != Source->GetRevision();
+	if( Changed || (Stream->Transient ? Stream->TransientFrame != Frame : !Stream->Buffer) )
 	{
 		Size = Source->GetSize();
-		Stream->Cache(Source);
+		// A buffer of its own for every pawn's skin on every frame took 2% of a 16 bot match.
+		if( Changed && Stream->ChangedFrame && Stream->ChangedFrame + 1 >= Frame )
+		{
+			Source->GetStreamData(MetalTransient(RenDev->Backend,Size,16,&Stream->TransientBuffer,&Stream->TransientOffset));
+			Stream->CachedRevision	= Source->GetRevision();
+			Stream->TransientFrame	= Frame;
+			Stream->Transient		= 1;
+		}
+		else
+		{
+			Stream->Cache(Source);
+			Stream->Transient = 0;
+		}
+		if( Changed )
+			Stream->ChangedFrame = Frame;
 	}
-	Out.Buffer			= Stream->Buffer;
-	Out.Offset			= 0;
+	Out.Buffer			= Stream->Transient ? Stream->TransientBuffer : Stream->Buffer;
+	Out.Offset			= Stream->Transient ? Stream->TransientOffset : 0;
 	Out.Stride			= Source->GetStride();
 	Out.NumComponents	= Source->GetComponents(Out.Components);
 	return Size;
@@ -667,7 +684,13 @@ void FMetalRenderInterface::Draw(EPrimitiveType PrimitiveType,INT FirstIndex,INT
 	if( P->Uniforms[MU_Probe] != INDEX_NONE )
 	{
 		// A vec3 array in std140 has a stride of four floats.
-		FGLSLView::FProbe Found = View.FindProbe(Viewport,S->LocalToWorld,ViewModel);
+		if( !ProbeValid || ViewModel || appMemcmp(&ProbeLocalToWorld,&S->LocalToWorld,sizeof(FMatrix)) != 0 )
+		{
+			LastProbe			= View.FindProbe(Viewport,S->LocalToWorld,ViewModel);
+			ProbeLocalToWorld	= S->LocalToWorld;
+			ProbeValid			= !ViewModel;
+		}
+		const FGLSLView::FProbe& Found = LastProbe;
 		FLOAT Probe[3][4] = { { Found.Origin.X, Found.Origin.Y, Found.Origin.Z, 0 }, { Found.Min.X, Found.Min.Y, Found.Min.Z, 0 }, { Found.Max.X, Found.Max.Y, Found.Max.Z, 0 } };
 		PutUniform(Uniforms,P->Uniforms[MU_Probe],Probe,sizeof(Probe));
 	}

@@ -168,7 +168,17 @@ UBOOL FMetalRenderInterface::CompileMaterial(UMaterial* Material,FString* ErrorS
 	if( !KeyNum )
 		return 0;
 
-	DWORD Hash = appMemCrc(&Key(0),KeyNum);
+	// FNV-1a a word at a time, the bytewise CRC took a quarter of this function.
+	DWORD Hash = 2166136261u;
+	INT i = 0;
+	for( ; i + 4 <= KeyNum; i += 4 )
+	{
+		DWORD Word;
+		appMemcpy(&Word,&Key(i),4);
+		Hash = (Hash ^ Word) * 16777619u;
+	}
+	for( ; i < KeyNum; i++ )
+		Hash = (Hash ^ Key(i)) * 16777619u;
 	FMetalProgramEntry** Same = RenDev->Programs.Find(Hash);
 	for( FMetalProgramEntry* Candidate = Same ? *Same : NULL; Candidate; Candidate = Candidate->NextSameHash )
 	{

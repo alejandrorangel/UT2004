@@ -1462,11 +1462,23 @@ CORE_API const TCHAR* appTimestamp()
 }
 
 #if !DEFINED_appCycles
+#if defined(__APPLE__) && defined(__aarch64__)
+// The counter mach_absolute_time reads, without its barrier. The stat clocks around line checks,
+// actors and draws call this so often that going through clock_gettime took 8% of a 16 bot match's
+// main thread. GSecondsPerCycle is set from its frequency in appPlatformInit.
+CORE_API DWORD appCycles()
+{
+	QWORD Ticks;
+	__asm__ volatile( "mrs %0, cntvct_el0" : "=r"(Ticks) );
+	return (DWORD)Ticks;
+}
+#else
 // Microseconds, GSecondsPerCycle is set to match in appPlatformInit.
 CORE_API DWORD appCycles()
 {
 	return (DWORD)(QWORD)(appSeconds() * 1000000.0);
 }
+#endif
 #endif
 
 
@@ -1952,7 +1964,13 @@ void appPlatformInit()
 
 	debugf( NAME_Init, TEXT("OS Type=%s"), GMachineOS );
 
+#if defined(__APPLE__) && defined(__aarch64__)
+	QWORD Frequency;
+	__asm__ volatile( "mrs %0, cntfrq_el0" : "=r"(Frequency) );
+	GSecondsPerCycle = 1.0 / Frequency;
+#else
 	GSecondsPerCycle = 0.000001;
+#endif
 
 	struct sigaction SigAction;
 

@@ -86,6 +86,13 @@ class FMetalVertexStream : public FMetalResource
 public:
 	FMetalBuffer*	Buffer;
 	INT				Size;
+	// Streams that change from one frame to the next, as skinned meshes do, are written to the frame's
+	// ring instead of a buffer of their own per change.
+	FMetalBuffer*	TransientBuffer;
+	INT				TransientOffset;
+	DWORD			TransientFrame,
+					ChangedFrame;
+	UBOOL			Transient;
 
 	FMetalVertexStream(UMetalRenderDevice* InRenDev,QWORD InCacheId);
 	virtual ~FMetalVertexStream();
@@ -207,6 +214,9 @@ public:
 	FPlane				ViewFog,		// The player's zone fog, start, end, enabled and W 1 once recorded.
 						ViewFogColor;
 	FGLSLView			View;
+	FMatrix				ProbeLocalToWorld;	// The last probe looked up, as an object's sections share it.
+	FGLSLView::FProbe	LastProbe;
+	UBOOL				ProbeValid;
 
 	struct FDeferredDraw
 	{

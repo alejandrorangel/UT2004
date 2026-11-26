@@ -150,6 +150,7 @@ public:
 				Max;
 	};
 	TMap<QWORD,FProbe>		Probes;			// By quantised origin, so objects that stay put trace once.
+	TMap<QWORD,FProbe>		CoarseProbes;	// The first box traced in each larger cell, shared with what moves through it.
 	FName					ProbeMap;
 
 	// Explosions seen lately. Actors carry no spawn time, so the first frame one shows up starts its blast wave.

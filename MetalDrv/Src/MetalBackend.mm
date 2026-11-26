@@ -61,6 +61,44 @@ enum
 	SAMPLER_VARIANTS	= 32,
 };
 
+// What the open encoder has bound, so a draw sets only what differs from the one before. Setting
+// everything for every draw had the driver reload all of it, and copying the scene block and the
+// uniforms to both stages, near 1.5KB a draw, was a tenth of a 16 bot match's main thread.
+struct FMetalBound
+{
+	id<MTLRenderPipelineState>	Pipeline;
+	id<MTLDepthStencilState>	DepthState;
+	int							Cull;
+	float						DepthBias,
+								DepthSlope;
+	MTLViewport					Viewport;
+	MTLScissorRect				Scissor;
+	id<MTLBuffer>				Streams[METAL_MAX_STREAMS];
+	NSUInteger					StreamOffsets[METAL_MAX_STREAMS];
+	id<MTLTexture>				Textures[METAL_MAX_TEXTURES];
+	id<MTLSamplerState>			Samplers[METAL_MAX_TEXTURES];
+	float						Defaults[METAL_MAX_ATTRIBUTES][4];
+	std::vector<unsigned char>	Uniforms,
+								Scene;
+	bool						Valid,			// False, nothing is known to be bound.
+								UniformsSet,
+								SceneSet;
+
+	void Reset()
+	{
+		Pipeline	= nil;
+		DepthState	= nil;
+		for( int i=0; i<METAL_MAX_STREAMS; i++ )
+			Streams[i] = nil;
+		for( int i=0; i<METAL_MAX_TEXTURES; i++ )
+		{
+			Textures[i] = nil;
+			Samplers[i] = nil;
+		}
+		Valid = UniformsSet = SceneSet = false;
+	}
+};
+
 // The attachments of the target draws go to, which pipeline states depend on.
 struct FMetalFormats
 {
@@ -84,6 +122,7 @@ struct FMetalBackend
 	id<MTLTexture>				DrawableDepth = nil;
 	bool						DrawableStarted = false;	// Its first pass of the frame has to clear it.
 	id<MTLRenderCommandEncoder>	Encoder = nil;
+	FMetalBound					Bound;
 	FMetalTarget				Target = {};
 	bool						TargetIsDrawable = true;
 	FMetalFormats				Formats = {};
@@ -387,6 +426,7 @@ static void BeginPass(FMetalBackend* B)
 	if( B->GroupName.size() )
 		[B->Encoder pushDebugGroup:B->Encoder.label];
 	[B->Encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+	B->Bound.Reset();
 	B->ClearColor = B->ClearDepth = false;
 }
 
@@ -447,6 +487,7 @@ void MetalClear(FMetalBackend* B,bool Color,float R,float G,float Bl,float A,boo
 	float Value[4] = { R, G, Bl, A };
 	[E setFragmentBytes:Value length:sizeof(Value) atIndex:0];
 	[E drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	B->Bound.Reset();
 }
 
 void MetalEndFrame(FMetalBackend* B)
@@ -1033,17 +1074,8 @@ void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
 	id<MTLRenderPipelineState> State = Pipeline(B,D);
 	if( !State )
 		return;
+	// Opened even for a draw that covers nothing, which carries out a clear left for the target.
 	BeginPass(B);
-	id<MTLRenderCommandEncoder> E = B->Encoder;
-	[E setRenderPipelineState:State];
-	// A target without depth draws as if it always passed.
-	bool HasDepth = B->Formats.Depth != MTLPixelFormatInvalid;
-	[E setDepthStencilState:B->DepthStates[HasDepth ? (D->DepthTest ? 1 : 0) | (D->DepthWrite ? 2 : 0) : 0]];
-	[E setCullMode:D->Cull == MC_Front ? MTLCullModeFront : D->Cull == MC_Back ? MTLCullModeBack : MTLCullModeNone];
-	[E setDepthBias:D->DepthBias slopeScale:D->DepthSlope clamp:0.f];
-
-	MTLViewport Viewport = { (double)D->Viewport[0], (double)D->Viewport[1], (double)D->Viewport[2], (double)D->Viewport[3], D->DepthNear, D->DepthFar };
-	[E setViewport:Viewport];
 	// The scissor stays within the drawable, the viewport may not.
 	int X0 = D->Viewport[0] < 0 ? 0 : D->Viewport[0], Y0 = D->Viewport[1] < 0 ? 0 : D->Viewport[1];
 	int X1 = D->Viewport[0] + D->Viewport[2], Y1 = D->Viewport[1] + D->Viewport[3];
@@ -1051,25 +1083,80 @@ void MetalDraw(FMetalBackend* B,const FMetalDraw* D)
 	Y1 = Y1 > B->Height ? B->Height : Y1;
 	if( X1 <= X0 || Y1 <= Y0 )
 		return;
-	[E setScissorRect:(MTLScissorRect){ (NSUInteger)X0, (NSUInteger)Y0, (NSUInteger)(X1 - X0), (NSUInteger)(Y1 - Y0) }];
+	id<MTLRenderCommandEncoder> E = B->Encoder;
+	FMetalBound& Bound = B->Bound;
+	if( State != Bound.Pipeline )
+	{
+		[E setRenderPipelineState:State];
+		Bound.Pipeline = State;
+	}
+	// A target without depth draws as if it always passed.
+	bool HasDepth = B->Formats.Depth != MTLPixelFormatInvalid;
+	id<MTLDepthStencilState> DepthState = B->DepthStates[HasDepth ? (D->DepthTest ? 1 : 0) | (D->DepthWrite ? 2 : 0) : 0];
+	if( DepthState != Bound.DepthState )
+	{
+		[E setDepthStencilState:DepthState];
+		Bound.DepthState = DepthState;
+	}
+	MTLViewport		Viewport = { (double)D->Viewport[0], (double)D->Viewport[1], (double)D->Viewport[2], (double)D->Viewport[3], D->DepthNear, D->DepthFar };
+	MTLScissorRect	Scissor = { (NSUInteger)X0, (NSUInteger)Y0, (NSUInteger)(X1 - X0), (NSUInteger)(Y1 - Y0) };
+	if( !Bound.Valid || D->Cull != Bound.Cull )
+		[E setCullMode:D->Cull == MC_Front ? MTLCullModeFront : D->Cull == MC_Back ? MTLCullModeBack : MTLCullModeNone];
+	if( !Bound.Valid || D->DepthBias != Bound.DepthBias || D->DepthSlope != Bound.DepthSlope )
+		[E setDepthBias:D->DepthBias slopeScale:D->DepthSlope clamp:0.f];
+	if( !Bound.Valid || memcmp(&Viewport,&Bound.Viewport,sizeof(Viewport)) != 0 )
+		[E setViewport:Viewport];
+	if( !Bound.Valid || memcmp(&Scissor,&Bound.Scissor,sizeof(Scissor)) != 0 )
+		[E setScissorRect:Scissor];
+	if( !Bound.Valid || memcmp(D->Defaults,Bound.Defaults,sizeof(D->Defaults)) != 0 )
+	{
+		[E setVertexBytes:D->Defaults length:sizeof(D->Defaults) atIndex:DEFAULTS_BUFFER];
+		memcpy(Bound.Defaults,D->Defaults,sizeof(D->Defaults));
+	}
+	Bound.Cull			= D->Cull;
+	Bound.DepthBias		= D->DepthBias;
+	Bound.DepthSlope	= D->DepthSlope;
+	Bound.Viewport		= Viewport;
+	Bound.Scissor		= Scissor;
+	Bound.Valid			= true;
 
 	for( int i=0; i<D->NumStreams; i++ )
-		[E setVertexBuffer:D->Streams[i].Buffer->Buffer offset:D->Streams[i].Offset atIndex:METAL_FIRST_VERTEX_BUFFER + i];
-	[E setVertexBytes:D->Defaults length:sizeof(D->Defaults) atIndex:DEFAULTS_BUFFER];
-	if( D->UniformSize > 0 )
 	{
-		[E setVertexBytes:D->Uniforms length:D->UniformSize atIndex:METAL_UNIFORM_BUFFER];
-		[E setFragmentBytes:D->Uniforms length:D->UniformSize atIndex:METAL_UNIFORM_BUFFER];
+		id<MTLBuffer>	Buffer = D->Streams[i].Buffer->Buffer;
+		NSUInteger		At = (NSUInteger)D->Streams[i].Offset;
+		if( Buffer != Bound.Streams[i] )
+			[E setVertexBuffer:Buffer offset:At atIndex:METAL_FIRST_VERTEX_BUFFER + i];
+		else if( At != Bound.StreamOffsets[i] )
+			[E setVertexBufferOffset:At atIndex:METAL_FIRST_VERTEX_BUFFER + i];
+		Bound.Streams[i]		= Buffer;
+		Bound.StreamOffsets[i]	= At;
 	}
-	if( D->SceneSize > 0 )
+	// Both stages read the same copy, the bindings outlast a change of pipeline.
+	auto SetBytes = [&](const void* Data,int Size,std::vector<unsigned char>& Last,bool& Set,int Index)
 	{
-		[E setVertexBytes:D->Scene length:D->SceneSize atIndex:METAL_SCENE_BUFFER];
-		[E setFragmentBytes:D->Scene length:D->SceneSize atIndex:METAL_SCENE_BUFFER];
-	}
+		if( Size <= 0 || (Set && Last.size() == (size_t)Size && memcmp(Last.data(),Data,Size) == 0) )
+			return;
+		[E setVertexBytes:Data length:Size atIndex:Index];
+		[E setFragmentBytes:Data length:Size atIndex:Index];
+		Last.assign((const unsigned char*)Data,(const unsigned char*)Data + Size);
+		Set = true;
+	};
+	SetBytes(D->Uniforms,D->UniformSize,Bound.Uniforms,Bound.UniformsSet,METAL_UNIFORM_BUFFER);
+	SetBytes(D->Scene,D->SceneSize,Bound.Scene,Bound.SceneSet,METAL_SCENE_BUFFER);
 	for( int i=0; i<D->NumTextures; i++ )
 	{
-		[E setFragmentTexture:(D->Textures[i] ? D->Textures[i]->Texture : B->Black) atIndex:i];
-		[E setFragmentSamplerState:Sampler(B,D->SamplerFlags[i]) atIndex:i];
+		id<MTLTexture>		Texture = D->Textures[i] ? D->Textures[i]->Texture : B->Black;
+		id<MTLSamplerState>	Sampled = Sampler(B,D->SamplerFlags[i]);
+		if( Texture != Bound.Textures[i] )
+		{
+			[E setFragmentTexture:Texture atIndex:i];
+			Bound.Textures[i] = Texture;
+		}
+		if( Sampled != Bound.Samplers[i] )
+		{
+			[E setFragmentSamplerState:Sampled atIndex:i];
+			Bound.Samplers[i] = Sampled;
+		}
 	}
 
 	static const MTLPrimitiveType Types[] = { MTLPrimitiveTypeTriangle, MTLPrimitiveTypeTriangleStrip, MTLPrimitiveTypeLine, MTLPrimitiveTypePoint };
